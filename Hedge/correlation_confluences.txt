@@ -1,0 +1,1329 @@
+// === Phase 6A: Correlation Confluences - Cross-Asset Relationship Models ===
+#pragma once
+
+#include "financial_data.hpp"
+#include <immintrin.h>
+#include <algorithm>
+#include <cmath>
+#include <array>
+#include <deque>
+#include <numeric>
+#include <unordered_map>
+
+namespace trading {
+
+// Forward declaration from momentum_confluences.hpp
+template<typename Derived>
+class ConfluenceBase {
+public:
+    constexpr bool signal(const FinancialDataSoA& data) const noexcept {
+        return static_cast<const Derived*>(this)->signal_impl(data);
+    }
+    
+    constexpr double value(const FinancialDataSoA& data) const noexcept {
+        return static_cast<const Derived*>(this)->value_impl(data);
+    }
+    
+    constexpr const char* name() const noexcept {
+        return static_cast<const Derived*>(this)->name_impl();
+    }
+};
+
+// Stub for secondary data access - to be implemented with multi-asset support
+class SecondaryDataProvider {
+private:
+    // Simulated price data for secondary assets
+    mutable std::unordered_map<std::string, double> simulated_prices_;
+    
+public:
+    double get_secondary_data(const std::string& symbol) const noexcept {
+        // Stub implementation - returns simulated correlated data
+        auto it = simulated_prices_.find(symbol);
+        if (it != simulated_prices_.end()) {
+            return it->second;
+        }
+        
+        // Generate correlated price based on symbol
+        double base_price = 100.0;
+        if (symbol == "VIX") base_price = 20.0;
+        else if (symbol == "TNX") base_price = 4.5;
+        else if (symbol == "DXY") base_price = 103.0;
+        else if (symbol == "GC") base_price = 2000.0;
+        else if (symbol == "CL") base_price = 75.0;
+        
+        simulated_prices_[symbol] = base_price;
+        return base_price;
+    }
+};
+
+// Global secondary data provider instance
+static SecondaryDataProvider g_secondary_provider;
+
+// Helper functions for statistical calculations with AVX-512 optimization
+namespace stats {
+
+// AVX-512 optimized Pearson correlation calculation
+inline double calculate_correlation_avx512(const std::deque<double>& x, 
+                                          const std::deque<double>& y) noexcept {
+    if (x.size() != y.size() || x.size() < 2) return 0.0;
+    
+    const size_t n = x.size();
+    double sum_x = 0.0, sum_y = 0.0, sum_xy = 0.0, sum_x2 = 0.0, sum_y2 = 0.0;
+    
+#ifdef __AVX512F__
+    if (n >= 8) {
+        __m512d sum_x_vec = _mm512_setzero_pd();
+        __m512d sum_y_vec = _mm512_setzero_pd();
+        __m512d sum_xy_vec = _mm512_setzero_pd();
+        __m512d sum_x2_vec = _mm512_setzero_pd();
+        __m512d sum_y2_vec = _mm512_setzero_pd();
+        
+        const size_t simd_count = (n / 8) * 8;
+        for (size_t i = 0; i < simd_count; i += 8) {
+            __m512d x_vec = _mm512_loadu_pd(&x[i]);
+            __m512d y_vec = _mm512_loadu_pd(&y[i]);
+            
+            sum_x_vec = _mm512_add_pd(sum_x_vec, x_vec);
+            sum_y_vec = _mm512_add_pd(sum_y_vec, y_vec);
+            sum_xy_vec = _mm512_fmadd_pd(x_vec, y_vec, sum_xy_vec);
+            sum_x2_vec = _mm512_fmadd_pd(x_vec, x_vec, sum_x2_vec);
+            sum_y2_vec = _mm512_fmadd_pd(y_vec, y_vec, sum_y2_vec);
+        }
+        
+        sum_x = _mm512_reduce_add_pd(sum_x_vec);
+        sum_y = _mm512_reduce_add_pd(sum_y_vec);
+        sum_xy = _mm512_reduce_add_pd(sum_xy_vec);
+        sum_x2 = _mm512_reduce_add_pd(sum_x2_vec);
+        sum_y2 = _mm512_reduce_add_pd(sum_y2_vec);
+        
+        // Handle remaining elements
+        for (size_t i = simd_count; i < n; ++i) {
+            sum_x += x[i];
+            sum_y += y[i];
+            sum_xy += x[i] * y[i];
+            sum_x2 += x[i] * x[i];
+            sum_y2 += y[i] * y[i];
+        }
+    } else
+#endif
+    {
+        for (size_t i = 0; i < n; ++i) {
+            sum_x += x[i];
+            sum_y += y[i];
+            sum_xy += x[i] * y[i];
+            sum_x2 += x[i] * x[i];
+            sum_y2 += y[i] * y[i];
+        }
+    }
+    
+    double n_d = static_cast<double>(n);
+    double numerator = n_d * sum_xy - sum_x * sum_y;
+    double denominator = std::sqrt((n_d * sum_x2 - sum_x * sum_x) * (n_d * sum_y2 - sum_y * sum_y));
+    
+    return denominator > 0.0 ? numerator / denominator : 0.0;
+}
+
+// Z-score calculation
+inline double calculate_zscore(double value, double mean, double std_dev) noexcept {
+    return std_dev > 0.0 ? (value - mean) / std_dev : 0.0;
+}
+
+// Rolling mean calculation
+inline double calculate_rolling_mean(const std::deque<double>& data) noexcept {
+    if (data.empty()) return 0.0;
+    double sum = std::accumulate(data.begin(), data.end(), 0.0);
+    return sum / data.size();
+}
+
+// Rolling standard deviation
+inline double calculate_rolling_std(const std::deque<double>& data, double mean) noexcept {
+    if (data.size() < 2) return 0.0;
+    
+    double sum_sq_diff = 0.0;
+    for (double val : data) {
+        double diff = val - mean;
+        sum_sq_diff += diff * diff;
+    }
+    
+    return std::sqrt(sum_sq_diff / (data.size() - 1));
+}
+
+} // namespace stats
+
+// ============================================================================
+// 1. ES-NQ Spread Z-Score Confluence
+// Monitors the spread between S&P 500 and NASDAQ futures for arbitrage opportunities
+// Formula: Z = (Current_Spread - Mean_Spread) / StdDev_Spread
+// ============================================================================
+class ESNQSpreadConfluence : public ConfluenceBase<ESNQSpreadConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double SIGNAL_THRESHOLD = 2.0; // 2-sigma threshold
+    
+    mutable std::deque<double> spread_history_;
+    mutable double current_zscore_ = 0.0;
+    
+    void update_spread(const FinancialDataSoA& data) const noexcept {
+        double es_price = data.latest_price();
+        double nq_price = g_secondary_provider.get_secondary_data("NQ");
+        
+        // Calculate spread ratio (ES/NQ)
+        if (nq_price > 0.0) {
+            double spread = es_price / nq_price;
+            spread_history_.push_back(spread);
+            
+            if (spread_history_.size() > WINDOW_SIZE) {
+                spread_history_.pop_front();
+            }
+            
+            if (spread_history_.size() >= 20) {
+                double mean = stats::calculate_rolling_mean(spread_history_);
+                double std_dev = stats::calculate_rolling_std(spread_history_, mean);
+                current_zscore_ = stats::calculate_zscore(spread, mean, std_dev);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_spread(data);
+        // Signal when spread is extreme (mean reversion opportunity)
+        return std::abs(current_zscore_) > SIGNAL_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_spread(data);
+        return current_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "ES_NQ_Spread_ZScore";
+    }
+};
+
+// ============================================================================
+// 2. ES-VIX Inverse Correlation Confluence
+// Monitors the inverse relationship between S&P 500 and VIX for risk-on/risk-off signals
+// Formula: Correlation coefficient over rolling window, signal on breakdown
+// ============================================================================
+class ESVIXInverseConfluence : public ConfluenceBase<ESVIXInverseConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double NORMAL_CORRELATION = -0.75; // Expected inverse correlation
+    static constexpr double BREAKDOWN_THRESHOLD = 0.2; // Correlation breakdown threshold
+    
+    mutable std::deque<double> es_returns_;
+    mutable std::deque<double> vix_returns_;
+    mutable double current_correlation_ = NORMAL_CORRELATION;
+    mutable double prev_es_price_ = 0.0;
+    mutable double prev_vix_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double es_price = data.latest_price();
+        double vix_price = g_secondary_provider.get_secondary_data("VIX");
+        
+        if (!initialized_) {
+            prev_es_price_ = es_price;
+            prev_vix_price_ = vix_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_es_price_ > 0.0 && prev_vix_price_ > 0.0) {
+            double es_return = (es_price - prev_es_price_) / prev_es_price_;
+            double vix_return = (vix_price - prev_vix_price_) / prev_vix_price_;
+            
+            es_returns_.push_back(es_return);
+            vix_returns_.push_back(vix_return);
+            
+            if (es_returns_.size() > WINDOW_SIZE) {
+                es_returns_.pop_front();
+                vix_returns_.pop_front();
+            }
+            
+            if (es_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(es_returns_, vix_returns_);
+            }
+        }
+        
+        prev_es_price_ = es_price;
+        prev_vix_price_ = vix_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        // Signal when correlation breaks down (risk regime change)
+        return current_correlation_ > BREAKDOWN_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "ES_VIX_Inverse_Correlation";
+    }
+};
+
+// ============================================================================
+// 3. NQ-RTY Spread Confluence
+// Tech vs Small Cap spread for growth/value rotation signals
+// Formula: Log ratio spread with z-score normalization
+// ============================================================================
+class NQRTYSpreadConfluence : public ConfluenceBase<NQRTYSpreadConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double SIGNAL_THRESHOLD = 1.5;
+    
+    mutable std::deque<double> log_spread_history_;
+    mutable double current_zscore_ = 0.0;
+    
+    void update_spread(const FinancialDataSoA& data) const noexcept {
+        double nq_price = data.latest_price(); // Assuming primary is NQ
+        double rty_price = g_secondary_provider.get_secondary_data("RTY");
+        
+        if (nq_price > 0.0 && rty_price > 0.0) {
+            double log_spread = std::log(nq_price / rty_price);
+            log_spread_history_.push_back(log_spread);
+            
+            if (log_spread_history_.size() > WINDOW_SIZE) {
+                log_spread_history_.pop_front();
+            }
+            
+            if (log_spread_history_.size() >= 20) {
+                double mean = stats::calculate_rolling_mean(log_spread_history_);
+                double std_dev = stats::calculate_rolling_std(log_spread_history_, mean);
+                current_zscore_ = stats::calculate_zscore(log_spread, mean, std_dev);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_spread(data);
+        return std::abs(current_zscore_) > SIGNAL_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_spread(data);
+        return current_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "NQ_RTY_Spread";
+    }
+};
+
+// ============================================================================
+// 4. Equity-Bond Yield Correlation (SPY vs TNX)
+// Monitors equity-bond relationship for regime identification
+// ============================================================================
+class EquityBondYieldConfluence : public ConfluenceBase<EquityBondYieldConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double RISK_ON_CORRELATION = 0.6;  // Positive correlation in risk-on
+    static constexpr double RISK_OFF_CORRELATION = -0.3; // Negative in risk-off
+    
+    mutable std::deque<double> spy_returns_;
+    mutable std::deque<double> tnx_returns_;
+    mutable double current_correlation_ = 0.0;
+    mutable double prev_spy_price_ = 0.0;
+    mutable double prev_tnx_yield_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double spy_price = data.latest_price();
+        double tnx_yield = g_secondary_provider.get_secondary_data("TNX");
+        
+        if (!initialized_) {
+            prev_spy_price_ = spy_price;
+            prev_tnx_yield_ = tnx_yield;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_spy_price_ > 0.0 && prev_tnx_yield_ > 0.0) {
+            double spy_return = (spy_price - prev_spy_price_) / prev_spy_price_;
+            double tnx_return = (tnx_yield - prev_tnx_yield_) / prev_tnx_yield_;
+            
+            spy_returns_.push_back(spy_return);
+            tnx_returns_.push_back(tnx_return);
+            
+            if (spy_returns_.size() > WINDOW_SIZE) {
+                spy_returns_.pop_front();
+                tnx_returns_.pop_front();
+            }
+            
+            if (spy_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(spy_returns_, tnx_returns_);
+            }
+        }
+        
+        prev_spy_price_ = spy_price;
+        prev_tnx_yield_ = tnx_yield;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        // Signal on regime change
+        return current_correlation_ > RISK_ON_CORRELATION || current_correlation_ < RISK_OFF_CORRELATION;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Equity_Bond_Yield_Correlation";
+    }
+};
+
+// ============================================================================
+// 5. Gold-USD Correlation Confluence
+// Monitors GC/USD relationship for inflation and safe-haven signals
+// ============================================================================
+class GoldUSDConfluence : public ConfluenceBase<GoldUSDConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double NORMAL_CORRELATION = -0.5; // Typically inverse
+    static constexpr double BREAKDOWN_THRESHOLD = 0.2;
+    
+    mutable std::deque<double> gold_returns_;
+    mutable std::deque<double> usd_returns_;
+    mutable double current_correlation_ = NORMAL_CORRELATION;
+    mutable double prev_gold_price_ = 0.0;
+    mutable double prev_usd_index_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double gold_price = data.latest_price();
+        double usd_index = g_secondary_provider.get_secondary_data("DXY");
+        
+        if (!initialized_) {
+            prev_gold_price_ = gold_price;
+            prev_usd_index_ = usd_index;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_gold_price_ > 0.0 && prev_usd_index_ > 0.0) {
+            double gold_return = (gold_price - prev_gold_price_) / prev_gold_price_;
+            double usd_return = (usd_index - prev_usd_index_) / prev_usd_index_;
+            
+            gold_returns_.push_back(gold_return);
+            usd_returns_.push_back(usd_return);
+            
+            if (gold_returns_.size() > WINDOW_SIZE) {
+                gold_returns_.pop_front();
+                usd_returns_.pop_front();
+            }
+            
+            if (gold_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(gold_returns_, usd_returns_);
+            }
+        }
+        
+        prev_gold_price_ = gold_price;
+        prev_usd_index_ = usd_index;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        // Signal when correlation breaks down (safe-haven flows)
+        return current_correlation_ > BREAKDOWN_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Gold_USD_Correlation";
+    }
+};
+
+// ============================================================================
+// 6. Oil-USD Inverse Correlation Confluence
+// Crude oil vs Dollar relationship for commodity and energy signals
+// ============================================================================
+class OilUSDInverseConfluence : public ConfluenceBase<OilUSDInverseConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double NORMAL_CORRELATION = -0.4; // Typically inverse
+    static constexpr double BREAKDOWN_THRESHOLD = 0.1;
+    
+    mutable std::deque<double> oil_returns_;
+    mutable std::deque<double> usd_returns_;
+    mutable double current_correlation_ = NORMAL_CORRELATION;
+    mutable double prev_oil_price_ = 0.0;
+    mutable double prev_usd_index_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double oil_price = data.latest_price();
+        double usd_index = g_secondary_provider.get_secondary_data("DXY");
+        
+        if (!initialized_) {
+            prev_oil_price_ = oil_price;
+            prev_usd_index_ = usd_index;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_oil_price_ > 0.0 && prev_usd_index_ > 0.0) {
+            double oil_return = (oil_price - prev_oil_price_) / prev_oil_price_;
+            double usd_return = (usd_index - prev_usd_index_) / prev_usd_index_;
+            
+            oil_returns_.push_back(oil_return);
+            usd_returns_.push_back(usd_return);
+            
+            if (oil_returns_.size() > WINDOW_SIZE) {
+                oil_returns_.pop_front();
+                usd_returns_.pop_front();
+            }
+            
+            if (oil_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(oil_returns_, usd_returns_);
+            }
+        }
+        
+        prev_oil_price_ = oil_price;
+        prev_usd_index_ = usd_index;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_ > BREAKDOWN_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Oil_USD_Inverse_Correlation";
+    }
+};
+
+// ============================================================================
+// 7. Copper-China ETF Correlation Confluence
+// Dr. Copper as economic indicator vs China growth proxy
+// ============================================================================
+class CopperChinaConfluence : public ConfluenceBase<CopperChinaConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double STRONG_CORRELATION = 0.7;
+    
+    mutable std::deque<double> copper_returns_;
+    mutable std::deque<double> china_returns_;
+    mutable double current_correlation_ = 0.0;
+    mutable double prev_copper_price_ = 0.0;
+    mutable double prev_china_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double copper_price = data.latest_price();
+        double china_price = g_secondary_provider.get_secondary_data("FXI"); // China ETF proxy
+        
+        if (!initialized_) {
+            prev_copper_price_ = copper_price;
+            prev_china_price_ = china_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_copper_price_ > 0.0 && prev_china_price_ > 0.0) {
+            double copper_return = (copper_price - prev_copper_price_) / prev_copper_price_;
+            double china_return = (china_price - prev_china_price_) / prev_china_price_;
+            
+            copper_returns_.push_back(copper_return);
+            china_returns_.push_back(china_return);
+            
+            if (copper_returns_.size() > WINDOW_SIZE) {
+                copper_returns_.pop_front();
+                china_returns_.pop_front();
+            }
+            
+            if (copper_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(copper_returns_, china_returns_);
+            }
+        }
+        
+        prev_copper_price_ = copper_price;
+        prev_china_price_ = china_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_ > STRONG_CORRELATION;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Copper_China_Correlation";
+    }
+};
+
+// ============================================================================
+// 8. ES-Breadth Divergence Confluence
+// S&P 500 vs market breadth for internal market health
+// ============================================================================
+class ESBreadthDivergenceConfluence : public ConfluenceBase<ESBreadthDivergenceConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 50;
+    static constexpr double DIVERGENCE_THRESHOLD = 0.8;
+    
+    mutable std::deque<double> es_prices_;
+    mutable std::deque<double> breadth_ratios_;
+    mutable double current_divergence_ = 0.0;
+    
+    void update_divergence(const FinancialDataSoA& data) const noexcept {
+        double es_price = data.latest_price();
+        // Simulate breadth ratio (advance/decline)
+        double breadth_ratio = g_secondary_provider.get_secondary_data("BREADTH") / 100.0;
+        
+        es_prices_.push_back(es_price);
+        breadth_ratios_.push_back(breadth_ratio);
+        
+        if (es_prices_.size() > WINDOW_SIZE) {
+            es_prices_.pop_front();
+            breadth_ratios_.pop_front();
+        }
+        
+        if (es_prices_.size() >= 10) {
+            // Calculate price momentum vs breadth momentum
+            double es_momentum = (es_prices_.back() - es_prices_[0]) / es_prices_[0];
+            double breadth_momentum = (breadth_ratios_.back() - breadth_ratios_[0]) / std::abs(breadth_ratios_[0]);
+            
+            current_divergence_ = es_momentum - breadth_momentum;
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_divergence(data);
+        return std::abs(current_divergence_) > DIVERGENCE_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_divergence(data);
+        return current_divergence_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "ES_Breadth_Divergence";
+    }
+};
+
+// ============================================================================
+// 9. QQQ-XLK Correlation Confluence
+// Tech ETF vs Tech sector correlation for sector rotation
+// ============================================================================
+class QQQXLKConfluence : public ConfluenceBase<QQQXLKConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double NORMAL_CORRELATION = 0.95;
+    static constexpr double BREAKDOWN_THRESHOLD = 0.85;
+    
+    mutable std::deque<double> qqq_returns_;
+    mutable std::deque<double> xlk_returns_;
+    mutable double current_correlation_ = NORMAL_CORRELATION;
+    mutable double prev_qqq_price_ = 0.0;
+    mutable double prev_xlk_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double qqq_price = data.latest_price();
+        double xlk_price = g_secondary_provider.get_secondary_data("XLK");
+        
+        if (!initialized_) {
+            prev_qqq_price_ = qqq_price;
+            prev_xlk_price_ = xlk_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_qqq_price_ > 0.0 && prev_xlk_price_ > 0.0) {
+            double qqq_return = (qqq_price - prev_qqq_price_) / prev_qqq_price_;
+            double xlk_return = (xlk_price - prev_xlk_price_) / prev_xlk_price_;
+            
+            qqq_returns_.push_back(qqq_return);
+            xlk_returns_.push_back(xlk_return);
+            
+            if (qqq_returns_.size() > WINDOW_SIZE) {
+                qqq_returns_.pop_front();
+                xlk_returns_.pop_front();
+            }
+            
+            if (qqq_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(qqq_returns_, xlk_returns_);
+            }
+        }
+        
+        prev_qqq_price_ = qqq_price;
+        prev_xlk_price_ = xlk_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_ < BREAKDOWN_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "QQQ_XLK_Correlation";
+    }
+};
+
+// ============================================================================
+// 10. SPY-HYG Risk On/Off Confluence
+// Equity vs High Yield Bond spread for risk sentiment
+// ============================================================================
+class SPYHYGRiskConfluence : public ConfluenceBase<SPYHYGRiskConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double RISK_ON_THRESHOLD = 1.5;
+    static constexpr double RISK_OFF_THRESHOLD = -1.5;
+    
+    mutable std::deque<double> risk_spread_history_;
+    mutable double current_risk_score_ = 0.0;
+    
+    void update_risk_spread(const FinancialDataSoA& data) const noexcept {
+        double spy_price = data.latest_price();
+        double hyg_price = g_secondary_provider.get_secondary_data("HYG");
+        
+        if (spy_price > 0.0 && hyg_price > 0.0) {
+            // Calculate risk spread (equity outperformance vs credit)
+            double risk_spread = std::log(spy_price / hyg_price);
+            risk_spread_history_.push_back(risk_spread);
+            
+            if (risk_spread_history_.size() > WINDOW_SIZE) {
+                risk_spread_history_.pop_front();
+            }
+            
+            if (risk_spread_history_.size() >= 20) {
+                double mean = stats::calculate_rolling_mean(risk_spread_history_);
+                double std_dev = stats::calculate_rolling_std(risk_spread_history_, mean);
+                current_risk_score_ = stats::calculate_zscore(risk_spread, mean, std_dev);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_risk_spread(data);
+        return current_risk_score_ > RISK_ON_THRESHOLD || current_risk_score_ < RISK_OFF_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_risk_spread(data);
+        return current_risk_score_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "SPY_HYG_Risk_OnOff";
+    }
+};
+
+// ============================================================================
+// 11. ES-DXY Inverse Relationship Confluence
+// S&P 500 vs Dollar strength for global flow analysis
+// ============================================================================
+class ESDXYInverseConfluence : public ConfluenceBase<ESDXYInverseConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double NORMAL_CORRELATION = -0.6;
+    static constexpr double BREAKDOWN_THRESHOLD = -0.2;
+    
+    mutable std::deque<double> es_returns_;
+    mutable std::deque<double> dxy_returns_;
+    mutable double current_correlation_ = NORMAL_CORRELATION;
+    mutable double prev_es_price_ = 0.0;
+    mutable double prev_dxy_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double es_price = data.latest_price();
+        double dxy_price = g_secondary_provider.get_secondary_data("DXY");
+        
+        if (!initialized_) {
+            prev_es_price_ = es_price;
+            prev_dxy_price_ = dxy_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_es_price_ > 0.0 && prev_dxy_price_ > 0.0) {
+            double es_return = (es_price - prev_es_price_) / prev_es_price_;
+            double dxy_return = (dxy_price - prev_dxy_price_) / prev_dxy_price_;
+            
+            es_returns_.push_back(es_return);
+            dxy_returns_.push_back(dxy_return);
+            
+            if (es_returns_.size() > WINDOW_SIZE) {
+                es_returns_.pop_front();
+                dxy_returns_.pop_front();
+            }
+            
+            if (es_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(es_returns_, dxy_returns_);
+            }
+        }
+        
+        prev_es_price_ = es_price;
+        prev_dxy_price_ = dxy_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_ > BREAKDOWN_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "ES_DXY_Inverse_Relationship";
+    }
+};
+
+// ============================================================================
+// 12. CL-NG Spread Confluence
+// Crude Oil vs Natural Gas energy complex arbitrage
+// ============================================================================
+class CLNGSpreadConfluence : public ConfluenceBase<CLNGSpreadConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double SIGNAL_THRESHOLD = 2.0;
+    
+    mutable std::deque<double> energy_spread_history_;
+    mutable double current_zscore_ = 0.0;
+    
+    void update_spread(const FinancialDataSoA& data) const noexcept {
+        double cl_price = data.latest_price();
+        double ng_price = g_secondary_provider.get_secondary_data("NG");
+        
+        if (cl_price > 0.0 && ng_price > 0.0) {
+            // Energy complex spread (CL/NG ratio)
+            double energy_spread = cl_price / ng_price;
+            energy_spread_history_.push_back(energy_spread);
+            
+            if (energy_spread_history_.size() > WINDOW_SIZE) {
+                energy_spread_history_.pop_front();
+            }
+            
+            if (energy_spread_history_.size() >= 20) {
+                double mean = stats::calculate_rolling_mean(energy_spread_history_);
+                double std_dev = stats::calculate_rolling_std(energy_spread_history_, mean);
+                current_zscore_ = stats::calculate_zscore(energy_spread, mean, std_dev);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_spread(data);
+        return std::abs(current_zscore_) > SIGNAL_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_spread(data);
+        return current_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "CL_NG_Spread";
+    }
+};
+
+// ============================================================================
+// 13. GC-SI Correlation Confluence
+// Gold vs Silver precious metals correlation
+// ============================================================================
+class GCSICorrelationConfluence : public ConfluenceBase<GCSICorrelationConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double NORMAL_CORRELATION = 0.8;
+    static constexpr double BREAKDOWN_THRESHOLD = 0.6;
+    
+    mutable std::deque<double> gc_returns_;
+    mutable std::deque<double> si_returns_;
+    mutable double current_correlation_ = NORMAL_CORRELATION;
+    mutable double prev_gc_price_ = 0.0;
+    mutable double prev_si_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double gc_price = data.latest_price();
+        double si_price = g_secondary_provider.get_secondary_data("SI");
+        
+        if (!initialized_) {
+            prev_gc_price_ = gc_price;
+            prev_si_price_ = si_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_gc_price_ > 0.0 && prev_si_price_ > 0.0) {
+            double gc_return = (gc_price - prev_gc_price_) / prev_gc_price_;
+            double si_return = (si_price - prev_si_price_) / prev_si_price_;
+            
+            gc_returns_.push_back(gc_return);
+            si_returns_.push_back(si_return);
+            
+            if (gc_returns_.size() > WINDOW_SIZE) {
+                gc_returns_.pop_front();
+                si_returns_.pop_front();
+            }
+            
+            if (gc_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(gc_returns_, si_returns_);
+            }
+        }
+        
+        prev_gc_price_ = gc_price;
+        prev_si_price_ = si_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_ < BREAKDOWN_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "GC_SI_Correlation";
+    }
+};
+
+// ============================================================================
+// 14. ES-ZN Yield Spread Confluence
+// Equity vs Treasury yield spread for monetary policy signals
+// ============================================================================
+class ESZNYieldSpreadConfluence : public ConfluenceBase<ESZNYieldSpreadConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double SIGNAL_THRESHOLD = 2.0;
+    
+    mutable std::deque<double> yield_spread_history_;
+    mutable double current_zscore_ = 0.0;
+    
+    void update_spread(const FinancialDataSoA& data) const noexcept {
+        double es_price = data.latest_price();
+        double zn_price = g_secondary_provider.get_secondary_data("ZN");
+        
+        if (es_price > 0.0 && zn_price > 0.0) {
+            // Equity/Bond ratio as yield spread proxy
+            double yield_spread = es_price / zn_price;
+            yield_spread_history_.push_back(yield_spread);
+            
+            if (yield_spread_history_.size() > WINDOW_SIZE) {
+                yield_spread_history_.pop_front();
+            }
+            
+            if (yield_spread_history_.size() >= 20) {
+                double mean = stats::calculate_rolling_mean(yield_spread_history_);
+                double std_dev = stats::calculate_rolling_std(yield_spread_history_, mean);
+                current_zscore_ = stats::calculate_zscore(yield_spread, mean, std_dev);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_spread(data);
+        return std::abs(current_zscore_) > SIGNAL_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_spread(data);
+        return current_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "ES_ZN_Yield_Spread";
+    }
+};
+
+// ============================================================================
+// 15. Tech-Utilities Relative Strength (XLK/XLU)
+// Growth vs Defensive sector rotation signal
+// ============================================================================
+class TechUtilitiesRatioConfluence : public ConfluenceBase<TechUtilitiesRatioConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double SIGNAL_THRESHOLD = 1.5;
+    
+    mutable std::deque<double> ratio_history_;
+    mutable double current_zscore_ = 0.0;
+    
+    void update_ratio(const FinancialDataSoA& data) const noexcept {
+        double xlk_price = data.latest_price();
+        double xlu_price = g_secondary_provider.get_secondary_data("XLU");
+        
+        if (xlk_price > 0.0 && xlu_price > 0.0) {
+            double tech_utility_ratio = xlk_price / xlu_price;
+            ratio_history_.push_back(tech_utility_ratio);
+            
+            if (ratio_history_.size() > WINDOW_SIZE) {
+                ratio_history_.pop_front();
+            }
+            
+            if (ratio_history_.size() >= 20) {
+                double mean = stats::calculate_rolling_mean(ratio_history_);
+                double std_dev = stats::calculate_rolling_std(ratio_history_, mean);
+                current_zscore_ = stats::calculate_zscore(tech_utility_ratio, mean, std_dev);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_ratio(data);
+        return std::abs(current_zscore_) > SIGNAL_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_ratio(data);
+        return current_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Tech_Utilities_Ratio";
+    }
+};
+
+// ============================================================================
+// 16. Small vs Large Cap (IWM/SPY)
+// Size factor rotation signal
+// ============================================================================
+class SmallLargeCapConfluence : public ConfluenceBase<SmallLargeCapConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double SIGNAL_THRESHOLD = 1.5;
+    
+    mutable std::deque<double> size_ratio_history_;
+    mutable double current_zscore_ = 0.0;
+    
+    void update_ratio(const FinancialDataSoA& data) const noexcept {
+        double iwm_price = data.latest_price();
+        double spy_price = g_secondary_provider.get_secondary_data("SPY");
+        
+        if (iwm_price > 0.0 && spy_price > 0.0) {
+            double size_ratio = iwm_price / spy_price;
+            size_ratio_history_.push_back(size_ratio);
+            
+            if (size_ratio_history_.size() > WINDOW_SIZE) {
+                size_ratio_history_.pop_front();
+            }
+            
+            if (size_ratio_history_.size() >= 20) {
+                double mean = stats::calculate_rolling_mean(size_ratio_history_);
+                double std_dev = stats::calculate_rolling_std(size_ratio_history_, mean);
+                current_zscore_ = stats::calculate_zscore(size_ratio, mean, std_dev);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_ratio(data);
+        return std::abs(current_zscore_) > SIGNAL_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_ratio(data);
+        return current_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Small_Large_Cap_Ratio";
+    }
+};
+
+// ============================================================================
+// 17. Emerging vs US Equities (EEM/SPY)
+// Global risk appetite and flow analysis
+// ============================================================================
+class EmergingUSEquitiesConfluence : public ConfluenceBase<EmergingUSEquitiesConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double SIGNAL_THRESHOLD = 1.5;
+    
+    mutable std::deque<double> em_ratio_history_;
+    mutable double current_zscore_ = 0.0;
+    
+    void update_ratio(const FinancialDataSoA& data) const noexcept {
+        double eem_price = data.latest_price();
+        double spy_price = g_secondary_provider.get_secondary_data("SPY");
+        
+        if (eem_price > 0.0 && spy_price > 0.0) {
+            double em_ratio = eem_price / spy_price;
+            em_ratio_history_.push_back(em_ratio);
+            
+            if (em_ratio_history_.size() > WINDOW_SIZE) {
+                em_ratio_history_.pop_front();
+            }
+            
+            if (em_ratio_history_.size() >= 20) {
+                double mean = stats::calculate_rolling_mean(em_ratio_history_);
+                double std_dev = stats::calculate_rolling_std(em_ratio_history_, mean);
+                current_zscore_ = stats::calculate_zscore(em_ratio, mean, std_dev);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_ratio(data);
+        return std::abs(current_zscore_) > SIGNAL_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_ratio(data);
+        return current_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Emerging_US_Equities_Ratio";
+    }
+};
+
+// ============================================================================
+// 18. Eurostoxx-S&P Correlation Confluence
+// Cross-continental equity correlation (stub implementation)
+// ============================================================================
+class EurostoxxSPConfluence : public ConfluenceBase<EurostoxxSPConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 200;
+    static constexpr double NORMAL_CORRELATION = 0.75;
+    
+    mutable std::deque<double> eur_returns_;
+    mutable std::deque<double> sp_returns_;
+    mutable double current_correlation_ = NORMAL_CORRELATION;
+    mutable double prev_eur_price_ = 0.0;
+    mutable double prev_sp_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double sp_price = data.latest_price();
+        double eur_price = g_secondary_provider.get_secondary_data("SX5E"); // Euro Stoxx 50 proxy
+        
+        if (!initialized_) {
+            prev_sp_price_ = sp_price;
+            prev_eur_price_ = eur_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_sp_price_ > 0.0 && prev_eur_price_ > 0.0) {
+            double sp_return = (sp_price - prev_sp_price_) / prev_sp_price_;
+            double eur_return = (eur_price - prev_eur_price_) / prev_eur_price_;
+            
+            sp_returns_.push_back(sp_return);
+            eur_returns_.push_back(eur_return);
+            
+            if (sp_returns_.size() > WINDOW_SIZE) {
+                sp_returns_.pop_front();
+                eur_returns_.pop_front();
+            }
+            
+            if (sp_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(sp_returns_, eur_returns_);
+            }
+        }
+        
+        prev_sp_price_ = sp_price;
+        prev_eur_price_ = eur_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_ < 0.5; // Signal on correlation breakdown
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Eurostoxx_SP_Correlation";
+    }
+};
+
+// ============================================================================
+// 19. ES vs Advance/Decline Line Correlation
+// Index vs market breadth internal health indicator
+// ============================================================================
+class ESAdvanceDeclineConfluence : public ConfluenceBase<ESAdvanceDeclineConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 100;
+    static constexpr double NORMAL_CORRELATION = 0.8;
+    static constexpr double BREAKDOWN_THRESHOLD = 0.5;
+    
+    mutable std::deque<double> es_returns_;
+    mutable std::deque<double> ad_line_returns_;
+    mutable double current_correlation_ = NORMAL_CORRELATION;
+    mutable double prev_es_price_ = 0.0;
+    mutable double prev_ad_line_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_correlation(const FinancialDataSoA& data) const noexcept {
+        double es_price = data.latest_price();
+        double ad_line = g_secondary_provider.get_secondary_data("ADLINE");
+        
+        if (!initialized_) {
+            prev_es_price_ = es_price;
+            prev_ad_line_ = ad_line;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_es_price_ > 0.0 && prev_ad_line_ > 0.0) {
+            double es_return = (es_price - prev_es_price_) / prev_es_price_;
+            double ad_return = (ad_line - prev_ad_line_) / prev_ad_line_;
+            
+            es_returns_.push_back(es_return);
+            ad_line_returns_.push_back(ad_return);
+            
+            if (es_returns_.size() > WINDOW_SIZE) {
+                es_returns_.pop_front();
+                ad_line_returns_.pop_front();
+            }
+            
+            if (es_returns_.size() >= 20) {
+                current_correlation_ = stats::calculate_correlation_avx512(es_returns_, ad_line_returns_);
+            }
+        }
+        
+        prev_es_price_ = es_price;
+        prev_ad_line_ = ad_line;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_ < BREAKDOWN_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_correlation(data);
+        return current_correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "ES_AdvanceDecline_Correlation";
+    }
+};
+
+// ============================================================================
+// 20. Cross-Asset PCA Factor Score Confluence
+// Principal Component Analysis of cross-asset relationships
+// Simplified first principal component implementation
+// ============================================================================
+class CrossAssetPCAConfluence : public ConfluenceBase<CrossAssetPCAConfluence> {
+private:
+    static constexpr int WINDOW_SIZE = 100;
+    static constexpr int NUM_ASSETS = 5; // ES, VIX, GC, DXY, CL
+    static constexpr double SIGNAL_THRESHOLD = 2.0;
+    
+    mutable std::array<std::deque<double>, NUM_ASSETS> asset_returns_;
+    mutable double current_factor_score_ = 0.0;
+    mutable std::array<double, NUM_ASSETS> factor_loadings_;
+    mutable std::array<double, NUM_ASSETS> prev_prices_;
+    mutable bool initialized_ = false;
+    
+    void update_pca_factor(const FinancialDataSoA& data) const noexcept {
+        // Collect current prices
+        std::array<double, NUM_ASSETS> current_prices = {
+            data.latest_price(),                                    // ES
+            g_secondary_provider.get_secondary_data("VIX"),        // VIX
+            g_secondary_provider.get_secondary_data("GC"),         // Gold
+            g_secondary_provider.get_secondary_data("DXY"),        // Dollar
+            g_secondary_provider.get_secondary_data("CL")          // Oil
+        };
+        
+        if (!initialized_) {
+            prev_prices_ = current_prices;
+            // Initialize factor loadings (simplified equal weights)
+            factor_loadings_ = {0.4, -0.3, 0.2, -0.3, 0.4}; // ES+, VIX-, GC+, DXY-, CL+
+            initialized_ = true;
+            return;
+        }
+        
+        // Calculate returns and update rolling windows
+        for (int i = 0; i < NUM_ASSETS; ++i) {
+            if (prev_prices_[i] > 0.0) {
+                double return_val = (current_prices[i] - prev_prices_[i]) / prev_prices_[i];
+                asset_returns_[i].push_back(return_val);
+                
+                if (asset_returns_[i].size() > WINDOW_SIZE) {
+                    asset_returns_[i].pop_front();
+                }
+            }
+        }
+        
+        // Calculate simplified first principal component score
+        if (asset_returns_[0].size() >= 10) {
+            current_factor_score_ = 0.0;
+            size_t min_size = asset_returns_[0].size();
+            
+            // Use most recent return for factor score
+            for (int i = 0; i < NUM_ASSETS; ++i) {
+                if (!asset_returns_[i].empty()) {
+                    current_factor_score_ += factor_loadings_[i] * asset_returns_[i].back();
+                }
+            }
+            
+            current_factor_score_ *= 100.0; // Scale for readability
+        }
+        
+        prev_prices_ = current_prices;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_pca_factor(data);
+        return std::abs(current_factor_score_) > SIGNAL_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_pca_factor(data);
+        return current_factor_score_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "CrossAsset_PCA_Factor";
+    }
+};
+
+} // namespace trading

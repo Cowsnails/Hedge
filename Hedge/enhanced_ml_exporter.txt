@@ -1,0 +1,663 @@
+// === Phase 7: Enhanced ML Exporter - 100-Feature Export Pipeline ===
+#pragma once
+
+#include "financial_data.hpp"
+#include "iqfeed_handler.hpp"
+#include "confluence_registry.hpp"
+#include <string>
+#include <vector>
+#include <fstream>
+#include <sstream>
+#include <memory>
+#include <mutex>
+#include <atomic>
+#include <chrono>
+#include <iomanip>
+#include <thread>
+#include <queue>
+#include <unordered_map>
+#include <algorithm>
+#include <numeric>
+
+namespace trading {
+
+// Enhanced ML feature vector with all 100 confluences
+struct MLFeatureVector100 {
+    // Basic market data
+    std::string symbol;
+    uint32_t ticker_id;
+    uint64_t timestamp_ns;
+    double price;
+    double volume;
+    double open;
+    double high;
+    double low;
+    
+    // 100 confluence values and signals
+    std::array<double, 100> confluence_values;
+    std::array<bool, 100> confluence_signals;
+    std::array<std::string, 100> confluence_names;
+    
+    // Derived technical features
+    double price_change_1min = 0.0;
+    double price_change_5min = 0.0;
+    double price_change_15min = 0.0;
+    double price_change_1hour = 0.0;
+    
+    double volume_ratio_5min = 1.0;
+    double volume_ratio_15min = 1.0;
+    double volume_ratio_1hour = 1.0;
+    
+    double volatility_5min = 0.0;
+    double volatility_15min = 0.0;
+    double volatility_1hour = 0.0;
+    
+    // High-level regime indicators
+    double momentum_composite = 0.0;    // Composite of momentum confluences (0-19)
+    double correlation_composite = 0.0; // Composite of correlation confluences (20-39)
+    double volatility_composite = 0.0;  // Composite of volatility confluences (40-59)
+    double breadth_composite = 0.0;     // Composite of breadth confluences (60-79)
+    double statistical_composite = 0.0; // Composite of statistical confluences (80-99)
+    
+    // Signal summary statistics
+    uint8_t total_signals_fired = 0;
+    uint8_t momentum_signals = 0;
+    uint8_t correlation_signals = 0;
+    uint8_t volatility_signals = 0;
+    uint8_t breadth_signals = 0;
+    uint8_t statistical_signals = 0;
+    
+    // Risk metrics
+    double drawdown_5min = 0.0;
+    double sharpe_5min = 0.0;
+    double max_adverse_excursion = 0.0;
+    
+    MLFeatureVector100() {
+        confluence_values.fill(0.0);
+        confluence_signals.fill(false);
+        for (auto& name : confluence_names) {
+            name = "Unknown";
+        }
+    }
+    
+    // Calculate composite scores
+    void calculate_composites() {
+        // Momentum composite (indices 0-19)
+        double momentum_sum = 0.0;
+        for (int i = 0; i < 20; ++i) {
+            momentum_sum += std::abs(confluence_values[i]);
+            if (confluence_signals[i]) momentum_signals++;
+        }
+        momentum_composite = momentum_sum / 20.0;
+        
+        // Correlation composite (indices 20-39)
+        double correlation_sum = 0.0;
+        for (int i = 20; i < 40; ++i) {
+            correlation_sum += std::abs(confluence_values[i]);
+            if (confluence_signals[i]) correlation_signals++;
+        }
+        correlation_composite = correlation_sum / 20.0;
+        
+        // Volatility composite (indices 40-59)
+        double volatility_sum = 0.0;
+        for (int i = 40; i < 60; ++i) {
+            volatility_sum += std::abs(confluence_values[i]);
+            if (confluence_signals[i]) volatility_signals++;
+        }
+        volatility_composite = volatility_sum / 20.0;
+        
+        // Breadth composite (indices 60-79)
+        double breadth_sum = 0.0;
+        for (int i = 60; i < 80; ++i) {
+            breadth_sum += std::abs(confluence_values[i]);
+            if (confluence_signals[i]) breadth_signals++;
+        }
+        breadth_composite = breadth_sum / 20.0;
+        
+        // Statistical composite (indices 80-99)
+        double statistical_sum = 0.0;
+        for (int i = 80; i < 100; ++i) {
+            statistical_sum += std::abs(confluence_values[i]);
+            if (confluence_signals[i]) statistical_signals++;
+        }
+        statistical_composite = statistical_sum / 20.0;
+        
+        // Total signals
+        total_signals_fired = momentum_signals + correlation_signals + 
+                             volatility_signals + breadth_signals + statistical_signals;
+    }
+};
+
+// Enhanced CSV exporter for 100-feature vectors
+class EnhancedCSVExporter {
+private:
+    std::string base_path_;
+    std::string current_filename_;
+    std::unique_ptr<std::ofstream> current_file_;
+    mutable std::mutex file_mutex_;
+    
+    // File rotation settings
+    size_t max_rows_per_file_;
+    size_t current_row_count_;
+    std::chrono::hours rotation_interval_;
+    std::chrono::system_clock::time_point last_rotation_;
+    
+    // Buffer for batched writes
+    std::queue<MLFeatureVector100> write_buffer_;
+    mutable std::mutex buffer_mutex_;
+    std::atomic<bool> flush_pending_{false};
+    
+    // Compression options
+    bool enable_compression_ = false;
+    
+public:
+    explicit EnhancedCSVExporter(const std::string& base_path, 
+                                size_t max_rows = 50000,  // Smaller files due to 100 features
+                                std::chrono::hours rotation_hours = std::chrono::hours(1))
+        : base_path_(base_path)
+        , max_rows_per_file_(max_rows)
+        , current_row_count_(0)
+        , rotation_interval_(rotation_hours)
+        , last_rotation_(std::chrono::system_clock::now()) {
+        
+        create_new_file();
+    }
+    
+    ~EnhancedCSVExporter() {
+        flush_buffer();
+        close_current_file();
+    }
+    
+    void add_feature_vector(const MLFeatureVector100& features) {
+        {
+            std::lock_guard<std::mutex> lock(buffer_mutex_);
+            write_buffer_.push(features);
+        }
+        
+        // Trigger flush if buffer is getting large
+        if (write_buffer_.size() > 500) {  // Smaller buffer due to larger feature vectors
+            flush_pending_.store(true);
+        }
+    }
+    
+    void flush_buffer() {
+        std::queue<MLFeatureVector100> temp_buffer;
+        
+        {
+            std::lock_guard<std::mutex> lock(buffer_mutex_);
+            temp_buffer.swap(write_buffer_);
+        }
+        
+        if (temp_buffer.empty()) return;
+        
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        check_file_rotation();
+        
+        if (!current_file_ || !current_file_->is_open()) {
+            create_new_file();
+        }
+        
+        while (!temp_buffer.empty()) {
+            write_feature_vector_to_file(temp_buffer.front());
+            temp_buffer.pop();
+            current_row_count_++;
+        }
+        
+        current_file_->flush();
+        flush_pending_.store(false);
+    }
+    
+    void rotate_file() {
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        close_current_file();
+        create_new_file();
+    }
+    
+    std::string get_current_filename() const {
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        return current_filename_;
+    }
+    
+    size_t get_rows_written() const { return current_row_count_; }
+    bool is_flush_pending() const { return flush_pending_.load(); }
+
+private:
+    void create_new_file() {
+        auto now = std::chrono::system_clock::now();
+        auto time_t = std::chrono::system_clock::to_time_t(now);
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch()) % 1000;
+        
+        std::stringstream ss;
+        ss << base_path_ << "/ml_features_100_"
+           << std::put_time(std::gmtime(&time_t), "%Y%m%d_%H%M%S")
+           << "_" << std::setfill('0') << std::setw(3) << ms.count()
+           << ".csv";
+        
+        current_filename_ = ss.str();
+        current_file_ = std::make_unique<std::ofstream>(current_filename_);
+        current_row_count_ = 0;
+        last_rotation_ = now;
+        
+        if (!current_file_->is_open()) {
+            throw std::runtime_error("Failed to create enhanced CSV file: " + current_filename_);
+        }
+        
+        write_csv_header();
+    }
+    
+    void close_current_file() {
+        if (current_file_ && current_file_->is_open()) {
+            current_file_->close();
+        }
+        current_file_.reset();
+    }
+    
+    void check_file_rotation() {
+        auto now = std::chrono::system_clock::now();
+        bool time_rotation = (now - last_rotation_) >= rotation_interval_;
+        bool size_rotation = current_row_count_ >= max_rows_per_file_;
+        
+        if (time_rotation || size_rotation) {
+            close_current_file();
+            create_new_file();
+        }
+    }
+    
+    void write_csv_header() {
+        if (!current_file_) return;
+        
+        // Basic market data headers
+        *current_file_ << "timestamp_ns,symbol,ticker_id,price,volume,open,high,low,";
+        
+        // Price change headers
+        *current_file_ << "price_change_1min,price_change_5min,price_change_15min,price_change_1hour,";
+        
+        // Volume ratio headers
+        *current_file_ << "volume_ratio_5min,volume_ratio_15min,volume_ratio_1hour,";
+        
+        // Volatility headers
+        *current_file_ << "volatility_5min,volatility_15min,volatility_1hour,";
+        
+        // Composite scores
+        *current_file_ << "momentum_composite,correlation_composite,volatility_composite,"
+                      << "breadth_composite,statistical_composite,";
+        
+        // Signal counts
+        *current_file_ << "total_signals,momentum_signals,correlation_signals,"
+                      << "volatility_signals,breadth_signals,statistical_signals,";
+        
+        // Risk metrics
+        *current_file_ << "drawdown_5min,sharpe_5min,max_adverse_excursion,";
+        
+        // 100 confluence value headers
+        for (int i = 0; i < 100; ++i) {
+            *current_file_ << "confluence_" << i << "_value,";
+        }
+        
+        // 100 confluence signal headers
+        for (int i = 0; i < 100; ++i) {
+            *current_file_ << "confluence_" << i << "_signal";
+            if (i < 99) *current_file_ << ",";
+        }
+        
+        *current_file_ << "\n";
+    }
+    
+    void write_feature_vector_to_file(const MLFeatureVector100& features) {
+        if (!current_file_) return;
+        
+        // Basic market data
+        *current_file_ << features.timestamp_ns << ","
+                      << features.symbol << ","
+                      << features.ticker_id << ","
+                      << std::fixed << std::setprecision(6)
+                      << features.price << ","
+                      << features.volume << ","
+                      << features.open << ","
+                      << features.high << ","
+                      << features.low << ",";
+        
+        // Price changes
+        *current_file_ << features.price_change_1min << ","
+                      << features.price_change_5min << ","
+                      << features.price_change_15min << ","
+                      << features.price_change_1hour << ",";
+        
+        // Volume ratios
+        *current_file_ << features.volume_ratio_5min << ","
+                      << features.volume_ratio_15min << ","
+                      << features.volume_ratio_1hour << ",";
+        
+        // Volatilities
+        *current_file_ << features.volatility_5min << ","
+                      << features.volatility_15min << ","
+                      << features.volatility_1hour << ",";
+        
+        // Composites
+        *current_file_ << features.momentum_composite << ","
+                      << features.correlation_composite << ","
+                      << features.volatility_composite << ","
+                      << features.breadth_composite << ","
+                      << features.statistical_composite << ",";
+        
+        // Signal counts
+        *current_file_ << static_cast<int>(features.total_signals_fired) << ","
+                      << static_cast<int>(features.momentum_signals) << ","
+                      << static_cast<int>(features.correlation_signals) << ","
+                      << static_cast<int>(features.volatility_signals) << ","
+                      << static_cast<int>(features.breadth_signals) << ","
+                      << static_cast<int>(features.statistical_signals) << ",";
+        
+        // Risk metrics
+        *current_file_ << features.drawdown_5min << ","
+                      << features.sharpe_5min << ","
+                      << features.max_adverse_excursion << ",";
+        
+        // 100 confluence values
+        for (int i = 0; i < 100; ++i) {
+            *current_file_ << features.confluence_values[i] << ",";
+        }
+        
+        // 100 confluence signals
+        for (int i = 0; i < 100; ++i) {
+            *current_file_ << (features.confluence_signals[i] ? 1 : 0);
+            if (i < 99) *current_file_ << ",";
+        }
+        
+        *current_file_ << "\n";
+    }
+};
+
+// Enhanced Result Exporter for 100-feature ML pipeline
+class EnhancedResultExporter {
+private:
+    std::unique_ptr<EnhancedCSVExporter> csv_exporter_;
+    
+    // Export settings
+    bool csv_enabled_;
+    std::string output_path_;
+    
+    // Background export thread
+    std::atomic<bool> running_;
+    std::thread export_thread_;
+    
+    // Feature calculation
+    std::unordered_map<uint32_t, std::vector<MLFeatureVector100>> price_history_;
+    mutable std::mutex history_mutex_;
+    
+    // Statistics
+    std::atomic<uint64_t> total_vectors_exported_{0};
+    std::atomic<uint64_t> export_errors_{0};
+    std::atomic<uint64_t> feature_calculations_{0};
+    
+    // Configuration for derived features
+    static constexpr size_t HISTORY_PERIODS[] = {60, 300, 900, 3600}; // 1min, 5min, 15min, 1hour
+    
+public:
+    explicit EnhancedResultExporter(const std::string& output_path, bool enable_csv = true)
+        : output_path_(output_path), csv_enabled_(enable_csv), running_(false) {
+        
+        if (csv_enabled_) {
+            csv_exporter_ = std::make_unique<EnhancedCSVExporter>(output_path);
+        }
+    }
+    
+    ~EnhancedResultExporter() {
+        stop();
+    }
+    
+    void start() {
+        if (running_.exchange(true)) return;
+        
+        export_thread_ = std::thread([this] { export_loop(); });
+    }
+    
+    void stop() {
+        if (!running_.exchange(false)) return;
+        
+        if (export_thread_.joinable()) {
+            export_thread_.join();
+        }
+        
+        if (csv_exporter_) {
+            csv_exporter_->flush_buffer();
+        }
+    }
+    
+    // Export confluence results with enhanced feature extraction
+    void export_confluence_results(
+        const std::vector<ConfluenceEvaluation>& evaluations,
+        const EnhancedFinancialDataSoA& market_data,
+        const SymbolMapper& symbol_mapper) {
+        
+        if (evaluations.empty()) return;
+        
+        try {
+            // Group evaluations by ticker
+            std::unordered_map<uint32_t, std::vector<const ConfluenceEvaluation*>> grouped_evals;
+            for (const auto& eval : evaluations) {
+                grouped_evals[eval.ticker_id].push_back(&eval);
+            }
+            
+            // Create enhanced feature vectors
+            for (const auto& [ticker_id, ticker_evals] : grouped_evals) {
+                MLFeatureVector100 features = create_enhanced_feature_vector(
+                    ticker_id, ticker_evals, market_data, symbol_mapper);
+                
+                export_feature_vector(features);
+            }
+            
+        } catch (const std::exception& e) {
+            export_errors_.fetch_add(1);
+            std::cerr << "Enhanced export error: " << e.what() << "\n";
+        }
+    }
+    
+    void export_feature_vector(const MLFeatureVector100& features) {
+        if (csv_enabled_ && csv_exporter_) {
+            csv_exporter_->add_feature_vector(features);
+        }
+        
+        update_price_history(features);
+        total_vectors_exported_.fetch_add(1);
+    }
+    
+    void flush_all() {
+        if (csv_exporter_) {
+            csv_exporter_->flush_buffer();
+        }
+    }
+    
+    void print_statistics() const {
+        std::cout << "\n=== Enhanced Result Exporter Statistics ===\n";
+        std::cout << "Total vectors exported: " << total_vectors_exported_.load() << "\n";
+        std::cout << "Export errors: " << export_errors_.load() << "\n";
+        std::cout << "Feature calculations: " << feature_calculations_.load() << "\n";
+        std::cout << "CSV enabled: " << (csv_enabled_ ? "Yes" : "No") << "\n";
+        
+        if (csv_exporter_) {
+            std::cout << "Current CSV file: " << csv_exporter_->get_current_filename() << "\n";
+            std::cout << "Rows in current file: " << csv_exporter_->get_rows_written() << "\n";
+            std::cout << "Flush pending: " << (csv_exporter_->is_flush_pending() ? "Yes" : "No") << "\n";
+        }
+        
+        {
+            std::lock_guard<std::mutex> lock(history_mutex_);
+            std::cout << "Price history tickers: " << price_history_.size() << "\n";
+        }
+    }
+
+private:
+    MLFeatureVector100 create_enhanced_feature_vector(
+        uint32_t ticker_id,
+        const std::vector<const ConfluenceEvaluation*>& evaluations,
+        const EnhancedFinancialDataSoA& market_data,
+        const SymbolMapper& symbol_mapper) {
+        
+        MLFeatureVector100 features;
+        features.ticker_id = ticker_id;
+        features.symbol = symbol_mapper.get_symbol(ticker_id);
+        
+        if (!evaluations.empty()) {
+            features.timestamp_ns = evaluations[0]->timestamp_ns;
+        }
+        
+        // Basic market data
+        features.price = market_data.latest_price();
+        features.volume = static_cast<double>(market_data.latest_volume());
+        features.open = market_data.latest_open();
+        features.high = market_data.latest_high();
+        features.low = market_data.latest_low();
+        
+        // Populate confluence data
+        std::fill(features.confluence_names.begin(), features.confluence_names.end(), "Empty");
+        
+        for (const auto* eval : evaluations) {
+            if (eval->confluence_id < 100) {
+                features.confluence_values[eval->confluence_id] = eval->value;
+                features.confluence_signals[eval->confluence_id] = eval->signal;
+                features.confluence_names[eval->confluence_id] = eval->name;
+            }
+        }
+        
+        // Calculate derived features
+        calculate_enhanced_derived_features(features, market_data);
+        
+        // Calculate composite scores
+        features.calculate_composites();
+        
+        feature_calculations_.fetch_add(1);
+        return features;
+    }
+    
+    void calculate_enhanced_derived_features(MLFeatureVector100& features, 
+                                           const EnhancedFinancialDataSoA& market_data) {
+        if (market_data.size() < 2) return;
+        
+        // Multi-timeframe price changes
+        for (size_t i = 0; i < 4; ++i) {
+            size_t period = HISTORY_PERIODS[i];
+            if (market_data.size() > period) {
+                double old_price = market_data.get_price(market_data.size() - period - 1);
+                if (old_price > 0) {
+                    double change = (features.price - old_price) / old_price;
+                    
+                    switch (i) {
+                        case 0: features.price_change_1min = change; break;
+                        case 1: features.price_change_5min = change; break;
+                        case 2: features.price_change_15min = change; break;
+                        case 3: features.price_change_1hour = change; break;
+                    }
+                }
+            }
+        }
+        
+        // Multi-timeframe volume ratios
+        for (size_t i = 1; i < 4; ++i) {  // Skip 1min for volume ratios
+            size_t period = HISTORY_PERIODS[i];
+            if (market_data.size() > period) {
+                double avg_volume = 0.0;
+                for (size_t j = 0; j < period && j < market_data.size(); ++j) {
+                    avg_volume += static_cast<double>(market_data.get_volume(market_data.size() - 1 - j));
+                }
+                avg_volume /= std::min(period, market_data.size());
+                
+                if (avg_volume > 0) {
+                    double ratio = features.volume / avg_volume;
+                    
+                    switch (i) {
+                        case 1: features.volume_ratio_5min = ratio; break;
+                        case 2: features.volume_ratio_15min = ratio; break;
+                        case 3: features.volume_ratio_1hour = ratio; break;
+                    }
+                }
+            }
+        }
+        
+        // Multi-timeframe volatilities
+        for (size_t i = 1; i < 4; ++i) {  // Skip 1min for volatility
+            size_t period = HISTORY_PERIODS[i];
+            if (market_data.size() > period) {
+                std::vector<double> returns;
+                returns.reserve(period);
+                
+                for (size_t j = 1; j < period && j < market_data.size(); ++j) {
+                    double curr_price = market_data.get_price(market_data.size() - j);
+                    double prev_price = market_data.get_price(market_data.size() - j - 1);
+                    
+                    if (prev_price > 0) {
+                        returns.push_back((curr_price - prev_price) / prev_price);
+                    }
+                }
+                
+                if (!returns.empty()) {
+                    double mean_return = std::accumulate(returns.begin(), returns.end(), 0.0) / returns.size();
+                    double variance = 0.0;
+                    
+                    for (double ret : returns) {
+                        variance += (ret - mean_return) * (ret - mean_return);
+                    }
+                    variance /= returns.size();
+                    double volatility = std::sqrt(variance * 252.0); // Annualized
+                    
+                    switch (i) {
+                        case 1: features.volatility_5min = volatility; break;
+                        case 2: features.volatility_15min = volatility; break;
+                        case 3: features.volatility_1hour = volatility; break;
+                    }
+                }
+            }
+        }
+        
+        // Calculate risk metrics (simplified)
+        if (market_data.size() >= 300) {  // 5 minutes of data
+            double peak_price = features.price;
+            double trough_price = features.price;
+            
+            for (size_t i = 0; i < 300 && i < market_data.size(); ++i) {
+                double price = market_data.get_price(market_data.size() - 1 - i);
+                peak_price = std::max(peak_price, price);
+                trough_price = std::min(trough_price, price);
+            }
+            
+            if (peak_price > 0) {
+                features.drawdown_5min = (peak_price - features.price) / peak_price;
+            }
+            
+            // Simplified Sharpe using 5min volatility
+            if (features.volatility_5min > 0) {
+                features.sharpe_5min = features.price_change_5min / features.volatility_5min;
+            }
+            
+            // Max adverse excursion
+            if (trough_price > 0) {
+                features.max_adverse_excursion = (features.price - trough_price) / features.price;
+            }
+        }
+    }
+    
+    void update_price_history(const MLFeatureVector100& features) {
+        std::lock_guard<std::mutex> lock(history_mutex_);
+        
+        auto& history = price_history_[features.ticker_id];
+        history.push_back(features);
+        
+        // Keep only recent history (memory efficiency)
+        if (history.size() > 4000) {  // ~1 hour at 1Hz
+            history.erase(history.begin(), history.begin() + 2000);
+        }
+    }
+    
+    void export_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            if (csv_exporter_ && csv_exporter_->is_flush_pending()) {
+                csv_exporter_->flush_buffer();
+            }
+            
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+    }
+};
+
+} // namespace trading

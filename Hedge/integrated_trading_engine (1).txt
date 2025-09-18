@@ -1,0 +1,654 @@
+// === Phase 4: Integrated Trading Engine with IQFeed and ML Export ===
+#pragma once
+
+#include "financial_data.hpp"
+#include "spsc_queue.hpp"
+#include "order_handler.hpp"
+#include "momentum_confluences.hpp"
+#include "momentum_confluences2.hpp"
+#include "iqfeed_handler.hpp"
+#include "result_exporter.hpp"
+#include <thread>
+#include <atomic>
+#include <memory>
+#include <vector>
+#include <string>
+#include <chrono>
+#include <algorithm>
+#include <numeric>
+#include <iostream>
+
+namespace trading {
+
+// Enhanced Trading Engine Core with IQFeed Integration
+class IntegratedTradingEngine {
+private:
+    // Data management with enhanced OHLC support
+    static constexpr size_t MAX_TICKERS = 1000;
+    static constexpr size_t MAX_CONFLUENCES = 20;
+    
+    // Enhanced data pool with OHLC
+    std::array<EnhancedFinancialDataSoA, MAX_TICKERS> enhanced_data_pool_;
+    std::array<bool, MAX_TICKERS> ticker_active_;
+    
+    // IQFeed integration
+    std::unique_ptr<IQFeedHandler> iqfeed_handler_;
+    
+    // ML Export pipeline
+    std::unique_ptr<ResultExporter> result_exporter_;
+    
+    // Message queues
+    BoundedSPSCQueue<OHLCTickData, 8192> iqfeed_tick_queue_;
+    BoundedSPSCQueue<OrderRequest, 4096> order_queue_;
+    BoundedSPSCQueue<OrderResponse, 4096> response_queue_;
+    
+    // Order processing
+    std::unique_ptr<SimpleOrderHandler> order_handler_;
+    
+    // Threading control
+    std::atomic<bool> running_;
+    std::thread iqfeed_processor_thread_;
+    std::thread confluence_calculator_thread_;
+    std::thread order_processor_thread_;
+    std::thread ml_export_thread_;
+    
+    // Momentum confluence instances per ticker
+    struct ConfluenceSet {
+        // From momentum_confluences.hpp (10 confluences)
+        EMACrossoverConfluence ema_crossover;
+        RSIDivergenceConfluence rsi_divergence;
+        MACDConfluence macd;
+        BollingerBandsConfluence bollinger;
+        MomentumSlopeConfluence momentum_slope;
+        StochasticConfluence stochastic;
+        WilliamsRConfluence williams_r;
+        ROCConfluence roc;
+        CCIConfluence cci;
+        ADXConfluence adx;
+        
+        // From momentum_confluences2.hpp (10 confluences)
+        TEMAConfluence tema;
+        HullMAConfluence hull_ma;
+        KAMAConfluence kama;
+        VWAPOBVConfluence vwap_obv;
+        PriceVolumeCorrelationConfluence pv_correlation;
+        AccelerationOscillatorConfluence acceleration;
+        MomentumPersistenceConfluence persistence;
+        ParabolicSARConfluence parabolic_sar;
+        MultiTimeframeMomentumConfluence multi_timeframe;
+        AdvancedMomentumDivergenceConfluence advanced_divergence;
+    };
+    
+    std::array<ConfluenceSet, MAX_TICKERS> confluence_sets_;
+    
+    // Results storage
+    std::vector<ConfluenceResult> latest_results_;
+    mutable std::mutex results_mutex_;
+    
+    // Performance metrics
+    std::atomic<uint64_t> total_ticks_processed_{0};
+    std::atomic<uint64_t> total_confluences_calculated_{0};
+    std::atomic<uint64_t> total_processing_time_ns_{0};
+    std::atomic<uint64_t> total_ml_exports_{0};
+    
+    // Configuration
+    bool simulation_mode_ = false;
+    std::string output_path_ = "./ml_data";
+    
+public:
+    explicit IntegratedTradingEngine(const std::string& ml_output_path = "./ml_data")
+        : output_path_(ml_output_path), running_(false) {
+        
+        // Initialize components
+        iqfeed_handler_ = std::make_unique<IQFeedHandler>();
+        result_exporter_ = std::make_unique<ResultExporter>(output_path_, true, false); // CSV only
+        order_handler_ = create_order_handler<SimpleOrderHandler>();
+        
+        // Initialize ticker states
+        ticker_active_.fill(false);
+        
+        // Initialize enhanced data pool
+        for (size_t i = 0; i < MAX_TICKERS; ++i) {
+            enhanced_data_pool_[i] = EnhancedFinancialDataSoA(static_cast<uint32_t>(i));
+        }
+    }
+    
+    ~IntegratedTradingEngine() {
+        stop();
+    }
+    
+    // Initialize the engine
+    bool initialize() {
+        std::cout << "Initializing Integrated Trading Engine...\n";
+        
+        // Initialize IQFeed handler
+        if (!iqfeed_handler_->initialize()) {
+            std::cerr << "Failed to initialize IQFeed handler\n";
+            return false;
+        }
+        
+        // Load common futures symbols
+        iqfeed_handler_->load_futures_symbols();
+        
+        // Start result exporter
+        result_exporter_->start();
+        
+        std::cout << "Engine initialized successfully\n";
+        return true;
+    }
+    
+    // Start the engine
+    void start() {
+        if (running_.exchange(true)) {
+            return; // Already running
+        }
+        
+        std::cout << "Starting Integrated Trading Engine...\n";
+        
+        // Start IQFeed handler
+        iqfeed_handler_->start();
+        
+        // Start processing threads
+        iqfeed_processor_thread_ = std::thread([this] { iqfeed_processing_loop(); });
+        confluence_calculator_thread_ = std::thread([this] { confluence_calculation_loop(); });
+        order_processor_thread_ = std::thread([this] { order_processing_loop(); });
+        ml_export_thread_ = std::thread([this] { ml_export_loop(); });
+        
+        std::cout << "All threads started\n";
+    }
+    
+    // Stop the engine
+    void stop() {
+        if (!running_.exchange(false)) {
+            return; // Already stopped
+        }
+        
+        std::cout << "Stopping Integrated Trading Engine...\n";
+        
+        // Stop IQFeed handler
+        iqfeed_handler_->stop();
+        
+        // Stop result exporter
+        result_exporter_->stop();
+        
+        // Join threads
+        if (iqfeed_processor_thread_.joinable()) {
+            iqfeed_processor_thread_.join();
+        }
+        if (confluence_calculator_thread_.joinable()) {
+            confluence_calculator_thread_.join();
+        }
+        if (order_processor_thread_.joinable()) {
+            order_processor_thread_.join();
+        }
+        if (ml_export_thread_.joinable()) {
+            ml_export_thread_.join();
+        }
+        
+        std::cout << "Engine stopped\n";
+    }
+    
+    // Add symbol to watch
+    bool add_symbol(const std::string& symbol) {
+        return iqfeed_handler_->add_symbol(symbol);
+    }
+    
+    // Remove symbol from watch
+    bool remove_symbol(const std::string& symbol) {
+        return iqfeed_handler_->remove_symbol(symbol);
+    }
+    
+    // Submit order
+    bool submit_order(const OrderRequest& order) {
+        return order_queue_.try_enqueue(order);
+    }
+    
+    // Get order response
+    bool get_order_response(OrderResponse& response) {
+        return response_queue_.try_dequeue(response);
+    }
+    
+    // Get latest price for symbol
+    double get_latest_price(const std::string& symbol) {
+        uint32_t ticker_id = iqfeed_handler_->get_symbol_mapper().get_ticker_id(symbol);
+        if (ticker_id >= MAX_TICKERS || !ticker_active_[ticker_id]) {
+            return 0.0;
+        }
+        return enhanced_data_pool_[ticker_id].latest_price();
+    }
+    
+    // Get confluence results for symbol
+    std::vector<std::pair<std::string, double>> get_symbol_confluences(const std::string& symbol) {
+        uint32_t ticker_id = iqfeed_handler_->get_symbol_mapper().get_ticker_id(symbol);
+        return get_ticker_confluences(ticker_id);
+    }
+    
+    // Get confluence results for ticker ID
+    std::vector<std::pair<std::string, double>> get_ticker_confluences(uint32_t ticker_id) {
+        std::vector<std::pair<std::string, double>> results;
+        
+        if (ticker_id >= MAX_TICKERS || !ticker_active_[ticker_id]) {
+            return results;
+        }
+        
+        auto& data = enhanced_data_pool_[ticker_id];
+        if (data.empty()) return results;
+        
+        auto& confluences = confluence_sets_[ticker_id];
+        
+        // Evaluate all 20 momentum confluences
+        results.reserve(20);
+        
+        // From momentum_confluences.hpp
+        results.emplace_back(confluences.ema_crossover.name(), confluences.ema_crossover.value(data));
+        results.emplace_back(confluences.rsi_divergence.name(), confluences.rsi_divergence.value(data));
+        results.emplace_back(confluences.macd.name(), confluences.macd.value(data));
+        results.emplace_back(confluences.bollinger.name(), confluences.bollinger.value(data));
+        results.emplace_back(confluences.momentum_slope.name(), confluences.momentum_slope.value(data));
+        results.emplace_back(confluences.stochastic.name(), confluences.stochastic.value(data));
+        results.emplace_back(confluences.williams_r.name(), confluences.williams_r.value(data));
+        results.emplace_back(confluences.roc.name(), confluences.roc.value(data));
+        results.emplace_back(confluences.cci.name(), confluences.cci.value(data));
+        results.emplace_back(confluences.adx.name(), confluences.adx.value(data));
+        
+        // From momentum_confluences2.hpp
+        results.emplace_back(confluences.tema.name(), confluences.tema.value(data));
+        results.emplace_back(confluences.hull_ma.name(), confluences.hull_ma.value(data));
+        results.emplace_back(confluences.kama.name(), confluences.kama.value(data));
+        results.emplace_back(confluences.vwap_obv.name(), confluences.vwap_obv.value(data));
+        results.emplace_back(confluences.pv_correlation.name(), confluences.pv_correlation.value(data));
+        results.emplace_back(confluences.acceleration.name(), confluences.acceleration.value(data));
+        results.emplace_back(confluences.persistence.name(), confluences.persistence.value(data));
+        results.emplace_back(confluences.parabolic_sar.name(), confluences.parabolic_sar.value(data));
+        results.emplace_back(confluences.multi_timeframe.name(), confluences.multi_timeframe.value(data));
+        results.emplace_back(confluences.advanced_divergence.name(), confluences.advanced_divergence.value(data));
+        
+        return results;
+    }
+    
+    // Get active signals for symbol
+    std::vector<std::pair<std::string, double>> get_active_signals(const std::string& symbol) {
+        uint32_t ticker_id = iqfeed_handler_->get_symbol_mapper().get_ticker_id(symbol);
+        return get_active_signals_by_ticker(ticker_id);
+    }
+    
+    // Get active signals by ticker ID
+    std::vector<std::pair<std::string, double>> get_active_signals_by_ticker(uint32_t ticker_id) {
+        std::vector<std::pair<std::string, double>> active_signals;
+        
+        if (ticker_id >= MAX_TICKERS || !ticker_active_[ticker_id]) {
+            return active_signals;
+    }
+    
+    // Force flush of ML export buffers
+    void flush_ml_exports() {
+        if (result_exporter_) {
+            result_exporter_->flush_all();
+        }
+    }
+    
+    // Get comprehensive statistics
+    void print_comprehensive_statistics() const {
+        std::cout << "\n=== Integrated Trading Engine Statistics ===\n";
+        
+        // IQFeed statistics
+        iqfeed_handler_->print_statistics();
+        
+        // Engine statistics
+        std::cout << "\n=== Engine Performance ===\n";
+        uint64_t total_ticks = total_ticks_processed_.load();
+        uint64_t total_confluences = total_confluences_calculated_.load();
+        uint64_t total_time_ns = total_processing_time_ns_.load();
+        uint64_t total_exports = total_ml_exports_.load();
+        
+        std::cout << "Total ticks processed: " << total_ticks << "\n";
+        std::cout << "Total confluences calculated: " << total_confluences << "\n";
+        std::cout << "Total ML exports: " << total_exports << "\n";
+        
+        if (total_time_ns > 0) {
+            double avg_latency_us = static_cast<double>(total_time_ns) / total_confluences / 1000.0;
+            double throughput = static_cast<double>(total_confluences) * 1e9 / total_time_ns;
+            std::cout << "Average confluence latency: " << std::fixed << std::setprecision(2) << avg_latency_us << " μs\n";
+            std::cout << "Confluence throughput: " << std::fixed << std::setprecision(0) << throughput << " calculations/second\n";
+        }
+        
+        // Active tickers count
+        size_t active_count = 0;
+        for (size_t i = 0; i < MAX_TICKERS; ++i) {
+            if (ticker_active_[i]) active_count++;
+        }
+        std::cout << "Active tickers: " << active_count << "\n";
+        
+        // Order handler statistics
+        std::cout << "\n=== Order Management ===\n";
+        std::cout << "Orders processed: " << order_handler_->orders_processed() << "\n";
+        std::cout << "Order success rate: " << std::fixed << std::setprecision(2) << order_handler_->success_rate() * 100 << "%\n";
+        std::cout << "Average order latency: " << std::fixed << std::setprecision(2) << order_handler_->average_latency_us() << " μs\n";
+        
+        // ML Export statistics
+        std::cout << "\n=== ML Export Pipeline ===\n";
+        result_exporter_->print_statistics();
+    }
+
+private:
+    // Process IQFeed tick data
+    void iqfeed_processing_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            OHLCTickData tick;
+            
+            // Get tick from IQFeed handler
+            if (iqfeed_handler_->get_next_tick(tick)) {
+                // Validate ticker ID
+                if (tick.ticker_id < MAX_TICKERS) {
+                    // Mark ticker as active
+                    ticker_active_[tick.ticker_id] = true;
+                    
+                    // Add to enhanced data pool
+                    enhanced_data_pool_[tick.ticker_id].add_ohlc_tick(tick);
+                    
+                    // Queue for confluence calculation
+                    if (!iqfeed_tick_queue_.try_enqueue(tick)) {
+                        // Queue full - could log this condition
+                    }
+                    
+                    total_ticks_processed_.fetch_add(1);
+                }
+            } else {
+                // No ticks available - yield CPU
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        }
+    }
+    
+    // Calculate confluences for incoming ticks
+    void confluence_calculation_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            OHLCTickData tick;
+            
+            if (iqfeed_tick_queue_.try_dequeue(tick)) {
+                auto start_time = std::chrono::steady_clock::now();
+                
+                // Calculate confluences for this ticker
+                calculate_confluences_for_ticker(tick.ticker_id);
+                
+                auto end_time = std::chrono::steady_clock::now();
+                auto processing_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    end_time - start_time).count();
+                
+                total_confluences_calculated_.fetch_add(MAX_CONFLUENCES);
+                total_processing_time_ns_.fetch_add(processing_time);
+            } else {
+                // No ticks to process - yield CPU
+                std::this_thread::sleep_for(std::chrono::microseconds(10));
+            }
+        }
+    }
+    
+    // Calculate all confluences for a specific ticker
+    void calculate_confluences_for_ticker(uint32_t ticker_id) {
+        if (ticker_id >= MAX_TICKERS || !ticker_active_[ticker_id]) {
+            return;
+        }
+        
+        auto& data = enhanced_data_pool_[ticker_id];
+        if (data.empty()) return;
+        
+        auto& confluences = confluence_sets_[ticker_id];
+        uint64_t timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        
+        std::vector<ConfluenceResult> results;
+        results.reserve(MAX_CONFLUENCES);
+        
+        // Helper lambda to evaluate confluence and store result
+        auto evaluate = [&](auto& confluence) {
+            bool signal = confluence.signal(data);
+            double value = confluence.value(data);
+            results.emplace_back(confluence.name(), value, signal, timestamp, ticker_id);
+        };
+        
+        // Evaluate all confluences from momentum_confluences.hpp
+        evaluate(confluences.ema_crossover);
+        evaluate(confluences.rsi_divergence);
+        evaluate(confluences.macd);
+        evaluate(confluences.bollinger);
+        evaluate(confluences.momentum_slope);
+        evaluate(confluences.stochastic);
+        evaluate(confluences.williams_r);
+        evaluate(confluences.roc);
+        evaluate(confluences.cci);
+        evaluate(confluences.adx);
+        
+        // Evaluate all confluences from momentum_confluences2.hpp
+        evaluate(confluences.tema);
+        evaluate(confluences.hull_ma);
+        evaluate(confluences.kama);
+        evaluate(confluences.vwap_obv);
+        evaluate(confluences.pv_correlation);
+        evaluate(confluences.acceleration);
+        evaluate(confluences.persistence);
+        evaluate(confluences.parabolic_sar);
+        evaluate(confluences.multi_timeframe);
+        evaluate(confluences.advanced_divergence);
+        
+        // Store results for ML export
+        {
+            std::lock_guard<std::mutex> lock(results_mutex_);
+            latest_results_ = std::move(results);
+        }
+    }
+    
+    // Process order requests
+    void order_processing_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            OrderRequest request;
+            
+            if (order_queue_.try_dequeue(request)) {
+                OrderResponse response;
+                order_handler_->process_order(request, response);
+                
+                // Try to enqueue response (non-blocking)
+                if (!response_queue_.try_enqueue(response)) {
+                    // Response queue full - could log this condition
+                }
+            } else {
+                // No orders to process - yield CPU
+                std::this_thread::sleep_for(std::chrono::microseconds(10));
+            }
+        }
+    }
+    
+    // Export data to ML pipeline
+    void ml_export_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            // Export confluence results periodically
+            std::vector<ConfluenceResult> results_to_export;
+            
+            {
+                std::lock_guard<std::mutex> lock(results_mutex_);
+                if (!latest_results_.empty()) {
+                    results_to_export = latest_results_;
+                }
+            }
+            
+            if (!results_to_export.empty()) {
+                // Group results by ticker and export
+                std::unordered_map<uint32_t, std::vector<ConfluenceResult>> grouped_results;
+                for (const auto& result : results_to_export) {
+                    grouped_results[result.ticker_id].push_back(result);
+                }
+                
+                for (const auto& [ticker_id, ticker_results] : grouped_results) {
+                    if (ticker_id < MAX_TICKERS && ticker_active_[ticker_id]) {
+                        auto& data = enhanced_data_pool_[ticker_id];
+                        
+                        // Convert to format expected by result exporter
+                        std::vector<const ConfluenceResult*> result_ptrs;
+                        for (const auto& res : ticker_results) {
+                            result_ptrs.push_back(&res);
+                        }
+                        
+                        // Export to ML pipeline
+                        result_exporter_->export_confluence_results(
+                            ticker_results, data, iqfeed_handler_->get_symbol_mapper());
+                        
+                        total_ml_exports_.fetch_add(1);
+                    }
+                }
+            }
+            
+            // Export every 1 second
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    }
+};
+
+} // namespace trading
+
+// Example usage and demonstration
+namespace trading::example {
+
+void demonstrate_integrated_engine() {
+    std::cout << "=== Integrated Trading Engine with IQFeed Demo ===\n";
+    
+    // Create and initialize engine
+    IntegratedTradingEngine engine("./ml_output");
+    
+    if (!engine.initialize()) {
+        std::cerr << "Failed to initialize engine\n";
+        return;
+    }
+    
+    // Add some futures symbols
+    std::vector<std::string> test_symbols = {
+        "@ESZ24",  // S&P 500 E-mini
+        "@NQZ24",  // NASDAQ E-mini
+        "@YMZ24",  // Dow E-mini
+        "@RTYZ24", // Russell 2000 E-mini
+        "@CLZ24"   // Crude Oil
+    };
+    
+    for (const auto& symbol : test_symbols) {
+        if (engine.add_symbol(symbol)) {
+            std::cout << "Added symbol: " << symbol << "\n";
+        }
+    }
+    
+    // Start the engine
+    engine.start();
+    
+    // Let it run and collect data
+    std::cout << "\nRunning for 30 seconds to collect data...\n";
+    std::this_thread::sleep_for(std::chrono::seconds(30));
+    
+    // Check some confluence results
+    std::cout << "\n--- Confluence Analysis ---\n";
+    for (const auto& symbol : test_symbols) {
+        auto confluences = engine.get_symbol_confluences(symbol);
+        auto signals = engine.get_active_signals(symbol);
+        double price = engine.get_latest_price(symbol);
+        
+        std::cout << "\nSymbol: " << symbol << " (Price: $" << std::fixed << std::setprecision(2) << price << ")\n";
+        std::cout << "Active signals (" << signals.size() << "):\n";
+        
+        for (const auto& [name, value] : signals) {
+            std::cout << "  " << name << ": " << std::fixed << std::setprecision(6) << value << "\n";
+        }
+        
+        if (signals.empty()) {
+            std::cout << "  No active signals\n";
+        }
+    }
+    
+    // Generate some test orders based on signals
+    std::cout << "\n--- Order Generation ---\n";
+    uint64_t order_id = 1;
+    
+    for (const auto& symbol : test_symbols) {
+        auto signals = engine.get_active_signals(symbol);
+        if (!signals.empty()) {
+            double price = engine.get_latest_price(symbol);
+            if (price > 0) {
+                // Create market order based on signals
+                uint32_t ticker_id = 0; // Would get from symbol mapper in real implementation
+                OrderRequest order(order_id++, ticker_id, price, 1, OrderType::MARKET, 0);
+                
+                if (engine.submit_order(order)) {
+                    std::cout << "Submitted order for " << symbol << " at $" << price << "\n";
+                }
+            }
+        }
+    }
+    
+    // Check order responses
+    OrderResponse response;
+    int responses_received = 0;
+    while (engine.get_order_response(response) && responses_received < 10) {
+        std::cout << "Order " << response.order_id 
+                 << ": Status=" << static_cast<int>(response.status)
+                 << ", Price=$" << std::fixed << std::setprecision(2) << response.executed_price
+                 << ", Quantity=" << response.executed_quantity << "\n";
+        ++responses_received;
+    }
+    
+    // Print comprehensive statistics
+    std::cout << "\n--- Final Statistics ---\n";
+    engine.print_comprehensive_statistics();
+    
+    // Flush ML exports
+    std::cout << "\nFlushing ML export buffers...\n";
+    engine.flush_ml_exports();
+    
+    // Stop the engine
+    engine.stop();
+    
+    std::cout << "\n=== Demo Complete ===\n";
+    std::cout << "Successfully demonstrated:\n";
+    std::cout << "- Real-time IQFeed integration (simulation mode)\n";
+    std::cout << "- OHLC data population for enhanced indicators\n";
+    std::cout << "- Symbol to ticker ID mapping\n";
+    std::cout << "- All 20 momentum confluences with real market data\n";
+    std::cout << "- ML feature export pipeline (CSV format)\n";
+    std::cout << "- Order generation based on confluence signals\n";
+    std::cout << "- Comprehensive performance monitoring\n";
+    std::cout << "\nCheck ./ml_output directory for exported ML features\n";
+}
+
+} // namespace trading::example;
+        }
+        
+        auto& data = enhanced_data_pool_[ticker_id];
+        if (data.empty()) return active_signals;
+        
+        auto& confluences = confluence_sets_[ticker_id];
+        
+        // Check for active signals
+        auto check_signal = [&](auto& confluence) {
+            if (confluence.signal(data)) {
+                active_signals.emplace_back(confluence.name(), confluence.value(data));
+            }
+        };
+        
+        // Check all confluences
+        check_signal(confluences.ema_crossover);
+        check_signal(confluences.rsi_divergence);
+        check_signal(confluences.macd);
+        check_signal(confluences.bollinger);
+        check_signal(confluences.momentum_slope);
+        check_signal(confluences.stochastic);
+        check_signal(confluences.williams_r);
+        check_signal(confluences.roc);
+        check_signal(confluences.cci);
+        check_signal(confluences.adx);
+        check_signal(confluences.tema);
+        check_signal(confluences.hull_ma);
+        check_signal(confluences.kama);
+        check_signal(confluences.vwap_obv);
+        check_signal(confluences.pv_correlation);
+        check_signal(confluences.acceleration);
+        check_signal(confluences.persistence);
+        check_signal(confluences.parabolic_sar);
+        check_signal(confluences.multi_timeframe);
+        check_signal(confluences.advanced_divergence);
+        
+        return active_signals

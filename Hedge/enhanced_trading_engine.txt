@@ -1,0 +1,706 @@
+// === Phase 7: Enhanced Integrated Trading Engine - 100 Confluences × 1000 Tickers ===
+#pragma once
+
+#include "financial_data.hpp"
+#include "spsc_queue.hpp"
+#include "order_handler.hpp"
+#include "iqfeed_handler.hpp"
+#include "confluence_registry.hpp"
+#include "enhanced_ml_exporter.hpp"
+#include "risk_manager.hpp"
+#include "numa_thread_pool.hpp"
+#include <thread>
+#include <atomic>
+#include <memory>
+#include <vector>
+#include <string>
+#include <chrono>
+#include <algorithm>
+#include <numeric>
+#include <iostream>
+#include <fstream>
+#include <unordered_set>
+#include <json/json.h>  // For configuration (would need JSON library)
+
+namespace trading {
+
+// Configuration structure for the enhanced engine
+struct EngineConfiguration {
+    // Ticker management
+    std::vector<std::string> symbols;
+    size_t max_active_tickers = 1000;
+    
+    // Confluence configuration
+    bool enable_all_confluences = true;
+    std::unordered_map<std::string, ConfluenceConfig> symbol_confluence_configs;
+    
+    // Risk management
+    RiskConfig risk_config;
+    
+    // Performance settings
+    size_t numa_workers = 48;  // Xeon 6746E cores for trading
+    size_t confluence_batch_size = 50;  // Tickers per batch
+    uint64_t max_latency_us = 100;  // Maximum allowed latency
+    
+    // Export settings
+    std::string ml_export_path = "./ml_data";
+    bool enable_csv_export = true;
+    bool enable_parquet_export = false;
+    std::chrono::seconds export_frequency{1};  // Export every second
+    
+    // IQFeed settings
+    std::string iqfeed_host = "127.0.0.1";
+    int iqfeed_port = 5009;
+    bool simulation_mode = true;  // Default to simulation
+    
+    EngineConfiguration() = default;
+    
+    // Load configuration from JSON file
+    bool load_from_file(const std::string& config_file) {
+        // Placeholder - would implement JSON parsing
+        // For now, use defaults
+        return setup_defaults();
+    }
+    
+    bool setup_defaults() {
+        // Default futures symbols for demonstration
+        symbols = {
+            "@ESZ24", "@ESH25", "@ESM25",  // S&P 500 E-mini
+            "@NQZ24", "@NQH25", "@NQM25",  // NASDAQ E-mini
+            "@YMZ24", "@YMH25", "@YMM25",  // Dow E-mini
+            "@RTYZ24", "@RTYH25", "@RTYM25",  // Russell 2000 E-mini
+            "@CLZ24", "@CLH25", "@CLM25",  // Crude Oil
+            "@NGZ24", "@NGH25", "@NGM25",  // Natural Gas
+            "@GCZ24", "@GCG25", "@GCJ25",  // Gold
+            "@SIZ24", "@SIH25", "@SIK25",  // Silver
+            "@ZBZ24", "@ZBH25", "@ZBM25",  // 30-Year Treasury Bonds
+            "@ZNZ24", "@ZNH25", "@ZNM25"   // 10-Year Treasury Notes
+        };
+        
+        // Risk configuration
+        risk_config.max_position_per_confluence = 0.05;  // 5% max per confluence
+        risk_config.max_position_per_ticker = 0.10;      // 10% max per ticker
+        risk_config.max_portfolio_exposure = 0.80;       // 80% max total exposure
+        risk_config.daily_loss_limit = 0.02;             // 2% daily stop loss
+        risk_config.max_drawdown_limit = 0.05;           // 5% max drawdown
+        
+        return true;
+    }
+};
+
+// Work item for NUMA thread pool processing
+struct ConfluenceWorkItem {
+    uint32_t ticker_id;
+    std::string symbol;
+    uint64_t timestamp_ns;
+    
+    ConfluenceWorkItem() = default;
+    ConfluenceWorkItem(uint32_t tid, const std::string& sym, uint64_t ts)
+        : ticker_id(tid), symbol(sym), timestamp_ns(ts) {}
+};
+
+// Enhanced Trading Engine with 100 confluences × 1000 tickers capability
+class EnhancedIntegratedTradingEngine {
+private:
+    static constexpr size_t MAX_TICKERS = 1000;
+    static constexpr size_t TOTAL_CONFLUENCES = 100;
+    
+    // Core components
+    EngineConfiguration config_;
+    
+    // Data management
+    std::array<EnhancedFinancialDataSoA, MAX_TICKERS> enhanced_data_pool_;
+    std::array<bool, MAX_TICKERS> ticker_active_;
+    std::unordered_map<std::string, uint32_t> symbol_to_ticker_map_;
+    
+    // Component systems
+    std::unique_ptr<IQFeedHandler> iqfeed_handler_;
+    std::unique_ptr<ConfluenceRegistry> confluence_registry_;
+    std::unique_ptr<EnhancedResultExporter> result_exporter_;
+    std::unique_ptr<RiskManager> risk_manager_;
+    std::unique_ptr<SimpleOrderHandler> order_handler_;
+    
+    // NUMA-aware processing
+    std::unique_ptr<NUMAThreadPool<ConfluenceWorkItem>> numa_thread_pool_;
+    
+    // Message queues
+    BoundedSPSCQueue<OHLCTickData, 16384> iqfeed_tick_queue_;
+    BoundedSPSCQueue<ConfluenceWorkItem, 8192> confluence_work_queue_;
+    BoundedSPSCQueue<OrderRequest, 4096> order_queue_;
+    BoundedSPSCQueue<OrderResponse, 4096> response_queue_;
+    
+    // Threading control
+    std::atomic<bool> running_;
+    std::thread iqfeed_processor_thread_;
+    std::thread confluence_coordinator_thread_;
+    std::thread order_processor_thread_;
+    std::thread ml_export_thread_;
+    std::thread risk_monitor_thread_;
+    
+    // Results storage
+    std::vector<std::vector<ConfluenceEvaluation>> batch_results_;
+    mutable std::mutex results_mutex_;
+    
+    // Performance metrics
+    std::atomic<uint64_t> total_ticks_processed_{0};
+    std::atomic<uint64_t> total_confluence_evaluations_{0};
+    std::atomic<uint64_t> total_orders_generated_{0};
+    std::atomic<uint64_t> total_ml_exports_{0};
+    std::atomic<uint64_t> latency_violations_{0};
+    std::atomic<uint64_t> risk_violations_{0};
+    
+    // Timing statistics
+    std::atomic<uint64_t> max_processing_time_ns_{0};
+    std::atomic<uint64_t> total_processing_time_ns_{0};
+    
+public:
+    explicit EnhancedIntegratedTradingEngine(const EngineConfiguration& config = EngineConfiguration{})
+        : config_(config), running_(false) {
+        
+        // Initialize ticker states
+        ticker_active_.fill(false);
+        
+        // Initialize enhanced data pool
+        for (size_t i = 0; i < MAX_TICKERS; ++i) {
+            enhanced_data_pool_[i] = EnhancedFinancialDataSoA(static_cast<uint32_t>(i));
+        }
+        
+        // Initialize components
+        initialize_components();
+    }
+    
+    ~EnhancedIntegratedTradingEngine() {
+        stop();
+    }
+    
+    // Initialize all engine components
+    bool initialize() {
+        std::cout << "Initializing Enhanced Trading Engine with " 
+                 << config_.symbols.size() << " symbols...\n";
+        
+        if (!config_.load_from_file("config.json")) {
+            std::cout << "Using default configuration\n";
+        }
+        
+        // Initialize IQFeed handler
+        if (!iqfeed_handler_->initialize()) {
+            std::cerr << "Failed to initialize IQFeed handler\n";
+            return false;
+        }
+        
+        // Setup symbol mappings and add to watchlist
+        for (const auto& symbol : config_.symbols) {
+            uint32_t ticker_id = iqfeed_handler_->get_symbol_mapper().get_ticker_id(symbol);
+            if (ticker_id < MAX_TICKERS) {
+                symbol_to_ticker_map_[symbol] = ticker_id;
+                ticker_active_[ticker_id] = true;
+                iqfeed_handler_->add_symbol(symbol);
+                
+                // Configure confluences for this ticker
+                if (config_.enable_all_confluences) {
+                    confluence_registry_->enable_all_confluences_for_ticker(ticker_id);
+                } else {
+                    auto it = config_.symbol_confluence_configs.find(symbol);
+                    if (it != config_.symbol_confluence_configs.end()) {
+                        confluence_registry_->configure_ticker(ticker_id, it->second);
+                    }
+                }
+            }
+        }
+        
+        // Start result exporter
+        result_exporter_->start();
+        
+        // Initialize NUMA thread pool
+        numa_thread_pool_->start();
+        
+        // Partition tickers across NUMA workers
+        std::vector<uint32_t> active_ticker_ids;
+        for (const auto& [symbol, ticker_id] : symbol_to_ticker_map_) {
+            active_ticker_ids.push_back(ticker_id);
+        }
+        numa_thread_pool_->partition_tickers(active_ticker_ids);
+        
+        std::cout << "Engine initialized successfully\n";
+        std::cout << "Active tickers: " << active_ticker_ids.size() << "\n";
+        std::cout << "NUMA workers: " << numa_thread_pool_->get_worker_count() << "\n";
+        
+        return true;
+    }
+    
+    // Start the enhanced engine
+    void start() {
+        if (running_.exchange(true)) {
+            return; // Already running
+        }
+        
+        std::cout << "Starting Enhanced Trading Engine...\n";
+        
+        // Start IQFeed handler
+        iqfeed_handler_->start();
+        
+        // Start processing threads
+        iqfeed_processor_thread_ = std::thread([this] { iqfeed_processing_loop(); });
+        confluence_coordinator_thread_ = std::thread([this] { confluence_coordination_loop(); });
+        order_processor_thread_ = std::thread([this] { order_processing_loop(); });
+        ml_export_thread_ = std::thread([this] { ml_export_loop(); });
+        risk_monitor_thread_ = std::thread([this] { risk_monitoring_loop(); });
+        
+        std::cout << "All enhanced threads started\n";
+    }
+    
+    // Stop the enhanced engine
+    void stop() {
+        if (!running_.exchange(false)) {
+            return; // Already stopped
+        }
+        
+        std::cout << "Stopping Enhanced Trading Engine...\n";
+        
+        // Stop IQFeed handler
+        iqfeed_handler_->stop();
+        
+        // Stop NUMA thread pool
+        numa_thread_pool_->stop();
+        
+        // Stop result exporter
+        result_exporter_->stop();
+        
+        // Join threads
+        if (iqfeed_processor_thread_.joinable()) {
+            iqfeed_processor_thread_.join();
+        }
+        if (confluence_coordinator_thread_.joinable()) {
+            confluence_coordinator_thread_.join();
+        }
+        if (order_processor_thread_.joinable()) {
+            order_processor_thread_.join();
+        }
+        if (ml_export_thread_.joinable()) {
+            ml_export_thread_.join();
+        }
+        if (risk_monitor_thread_.joinable()) {
+            risk_monitor_thread_.join();
+        }
+        
+        std::cout << "Enhanced engine stopped\n";
+    }
+    
+    // Add symbol with custom confluence configuration
+    bool add_symbol_with_config(const std::string& symbol, const ConfluenceConfig& config) {
+        if (symbol_to_ticker_map_.size() >= MAX_TICKERS) {
+            std::cerr << "Maximum ticker limit reached\n";
+            return false;
+        }
+        
+        if (!iqfeed_handler_->add_symbol(symbol)) {
+            return false;
+        }
+        
+        uint32_t ticker_id = iqfeed_handler_->get_symbol_mapper().get_ticker_id(symbol);
+        if (ticker_id < MAX_TICKERS) {
+            symbol_to_ticker_map_[symbol] = ticker_id;
+            ticker_active_[ticker_id] = true;
+            confluence_registry_->configure_ticker(ticker_id, config);
+            return true;
+        }
+        
+        return false;
+    }
+    
+    // Get all active signals across all tickers (for monitoring)
+    std::vector<std::pair<std::string, std::vector<std::string>>> get_all_active_signals() {
+        std::vector<std::pair<std::string, std::vector<std::string>>> all_signals;
+        
+        for (const auto& [symbol, ticker_id] : symbol_to_ticker_map_) {
+            if (!ticker_active_[ticker_id] || enhanced_data_pool_[ticker_id].empty()) {
+                continue;
+            }
+            
+            auto evaluations = confluence_registry_->evaluate_ticker(
+                ticker_id, enhanced_data_pool_[ticker_id]);
+            
+            std::vector<std::string> active_signals;
+            for (const auto& eval : evaluations) {
+                if (eval.signal) {
+                    active_signals.push_back(eval.name);
+                }
+            }
+            
+            if (!active_signals.empty()) {
+                all_signals.emplace_back(symbol, std::move(active_signals));
+            }
+        }
+        
+        return all_signals;
+    }
+    
+    // Generate orders based on confluence signals
+    std::vector<OrderRequest> generate_confluence_orders(uint32_t ticker_id, 
+                                                        const std::vector<ConfluenceEvaluation>& evaluations,
+                                                        double current_price) {
+        std::vector<OrderRequest> orders;
+        
+        if (current_price <= 0.0 || evaluations.empty()) {
+            return orders;
+        }
+        
+        // Count signals by category
+        int momentum_signals = 0, correlation_signals = 0;
+        int volatility_signals = 0, breadth_signals = 0, statistical_signals = 0;
+        
+        for (const auto& eval : evaluations) {
+            if (!eval.signal) continue;
+            
+            if (eval.confluence_id < 20) momentum_signals++;
+            else if (eval.confluence_id < 40) correlation_signals++;
+            else if (eval.confluence_id < 60) volatility_signals++;
+            else if (eval.confluence_id < 80) breadth_signals++;
+            else if (eval.confluence_id < 100) statistical_signals++;
+        }
+        
+        // Multi-confluence decision logic (k-of-n)
+        int total_signals = momentum_signals + correlation_signals + volatility_signals + 
+                           breadth_signals + statistical_signals;
+        
+        // Require at least 3 signals from at least 2 different categories
+        if (total_signals >= 3) {
+            int categories_with_signals = 0;
+            if (momentum_signals > 0) categories_with_signals++;
+            if (correlation_signals > 0) categories_with_signals++;
+            if (volatility_signals > 0) categories_with_signals++;
+            if (breadth_signals > 0) categories_with_signals++;
+            if (statistical_signals > 0) categories_with_signals++;
+            
+            if (categories_with_signals >= 2) {
+                // Generate order
+                static std::atomic<uint64_t> order_id_counter{1};
+                uint64_t order_id = order_id_counter.fetch_add(1);
+                
+                // Calculate position size based on signal strength
+                double base_quantity = 1.0;
+                double signal_multiplier = std::min(2.0, static_cast<double>(total_signals) / 5.0);
+                uint64_t quantity = static_cast<uint64_t>(base_quantity * signal_multiplier);
+                
+                OrderRequest order(order_id, ticker_id, current_price, quantity, 
+                                 OrderType::MARKET, 0); // Buy order
+                
+                orders.push_back(order);
+                total_orders_generated_.fetch_add(1);
+            }
+        }
+        
+        return orders;
+    }
+    
+    // Get comprehensive performance statistics
+    void print_comprehensive_statistics() const {
+        std::cout << "\n=== Enhanced Trading Engine Statistics ===\n";
+        
+        // Engine-level statistics
+        uint64_t total_ticks = total_ticks_processed_.load();
+        uint64_t total_confluences = total_confluence_evaluations_.load();
+        uint64_t total_orders = total_orders_generated_.load();
+        uint64_t total_exports = total_ml_exports_.load();
+        uint64_t latency_viols = latency_violations_.load();
+        uint64_t risk_viols = risk_violations_.load();
+        uint64_t max_time_ns = max_processing_time_ns_.load();
+        uint64_t total_time_ns = total_processing_time_ns_.load();
+        
+        std::cout << "Total ticks processed: " << total_ticks << "\n";
+        std::cout << "Total confluence evaluations: " << total_confluences << "\n";
+        std::cout << "Total orders generated: " << total_orders << "\n";
+        std::cout << "Total ML exports: " << total_exports << "\n";
+        std::cout << "Latency violations (>100μs): " << latency_viols << "\n";
+        std::cout << "Risk violations: " << risk_viols << "\n";
+        
+        if (total_confluences > 0) {
+            double avg_latency_us = static_cast<double>(total_time_ns) / total_confluences / 1000.0;
+            double max_latency_us = static_cast<double>(max_time_ns) / 1000.0;
+            double throughput = static_cast<double>(total_confluences) * 1e9 / total_time_ns;
+            
+            std::cout << "Average confluence latency: " << std::fixed << std::setprecision(2) 
+                     << avg_latency_us << " μs\n";
+            std::cout << "Maximum confluence latency: " << std::fixed << std::setprecision(2) 
+                     << max_latency_us << " μs\n";
+            std::cout << "Confluence throughput: " << std::fixed << std::setprecision(0) 
+                     << throughput << " evals/second\n";
+        }
+        
+        // Active ticker count
+        size_t active_count = 0;
+        for (size_t i = 0; i < MAX_TICKERS; ++i) {
+            if (ticker_active_[i]) active_count++;
+        }
+        std::cout << "Active tickers: " << active_count << "\n";
+        
+        // Component statistics
+        std::cout << "\n=== Component Statistics ===\n";
+        iqfeed_handler_->print_statistics();
+        confluence_registry_->print_performance_statistics();
+        numa_thread_pool_->print_statistics();
+        result_exporter_->print_statistics();
+        risk_manager_->print_risk_statistics();
+    }
+    
+    // Force flush all export buffers
+    void flush_all_exports() {
+        result_exporter_->flush_all();
+    }
+
+private:
+    void initialize_components() {
+        // Initialize IQFeed handler
+        iqfeed_handler_ = std::make_unique<IQFeedHandler>();
+        
+        // Initialize confluence registry
+        confluence_registry_ = std::make_unique<ConfluenceRegistry>();
+        
+        // Initialize result exporter
+        result_exporter_ = std::make_unique<EnhancedResultExporter>(
+            config_.ml_export_path, config_.enable_csv_export);
+        
+        // Initialize risk manager
+        risk_manager_ = std::make_unique<RiskManager>(config_.risk_config);
+        
+        // Initialize order handler
+        order_handler_ = create_order_handler<SimpleOrderHandler>();
+        
+        // Initialize NUMA thread pool
+        numa_thread_pool_ = std::make_unique<NUMAThreadPool<ConfluenceWorkItem>>();
+        
+        // Reserve space for batch results
+        batch_results_.reserve(config_.confluence_batch_size);
+    }
+    
+    // Process incoming IQFeed tick data
+    void iqfeed_processing_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            OHLCTickData tick;
+            
+            if (iqfeed_handler_->get_next_tick(tick)) {
+                if (tick.ticker_id < MAX_TICKERS && ticker_active_[tick.ticker_id]) {
+                    // Add to enhanced data pool
+                    enhanced_data_pool_[tick.ticker_id].add_ohlc_tick(tick);
+                    
+                    // Queue for confluence processing
+                    auto it = symbol_to_ticker_map_.find(tick.symbol);
+                    if (it != symbol_to_ticker_map_.end()) {
+                        ConfluenceWorkItem work_item(tick.ticker_id, tick.symbol, tick.timestamp_ns);
+                        
+                        if (!confluence_work_queue_.try_enqueue(work_item)) {
+                            // Queue full - could log this
+                        }
+                    }
+                    
+                    total_ticks_processed_.fetch_add(1);
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+    }
+    
+    // Coordinate confluence evaluation across NUMA workers
+    void confluence_coordination_loop() {
+        std::vector<ConfluenceWorkItem> work_batch;
+        work_batch.reserve(config_.confluence_batch_size);
+        
+        while (running_.load(std::memory_order_relaxed)) {
+            // Collect work items into batches
+            ConfluenceWorkItem work_item;
+            bool collected_any = false;
+            
+            while (work_batch.size() < config_.confluence_batch_size && 
+                   confluence_work_queue_.try_dequeue(work_item)) {
+                work_batch.push_back(work_item);
+                collected_any = true;
+            }
+            
+            if (collected_any) {
+                auto start_time = std::chrono::steady_clock::now();
+                
+                // Process batch using NUMA workers
+                process_confluence_batch(work_batch);
+                
+                auto end_time = std::chrono::steady_clock::now();
+                uint64_t processing_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    end_time - start_time).count();
+                
+                total_processing_time_ns_.fetch_add(processing_time);
+                
+                // Update max processing time
+                uint64_t current_max = max_processing_time_ns_.load();
+                while (processing_time > current_max && 
+                       !max_processing_time_ns_.compare_exchange_weak(current_max, processing_time)) {
+                }
+                
+                // Check for latency violations
+                uint64_t latency_us = processing_time / 1000;
+                if (latency_us > config_.max_latency_us) {
+                    latency_violations_.fetch_add(1);
+                }
+                
+                work_batch.clear();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(10));
+            }
+        }
+    }
+    
+    // Process a batch of confluence work items
+    void process_confluence_batch(const std::vector<ConfluenceWorkItem>& work_batch) {
+        if (work_batch.empty()) return;
+        
+        // Group by NUMA node for optimal distribution
+        std::unordered_map<uint32_t, std::vector<ConfluenceWorkItem>> numa_groups;
+        
+        for (const auto& item : work_batch) {
+            // Simple hash-based distribution for now
+            uint32_t numa_node = item.ticker_id % numa_thread_pool_->get_worker_count();
+            numa_groups[numa_node].push_back(item);
+        }
+        
+        // Submit work to NUMA thread pool
+        for (const auto& [numa_node, node_items] : numa_groups) {
+            for (const auto& item : node_items) {
+                // Create work function for confluence evaluation
+                auto confluence_task = [this](ConfluenceWorkItem& work_item) {
+                    this->evaluate_confluence_for_ticker(work_item);
+                };
+                
+                WorkItem<ConfluenceWorkItem> work(confluence_task, item, item.ticker_id);
+                numa_thread_pool_->submit_work(std::move(work));
+            }
+        }
+    }
+    
+    // Evaluate all confluences for a single ticker (called by NUMA workers)
+    void evaluate_confluence_for_ticker(const ConfluenceWorkItem& work_item) {
+        if (!ticker_active_[work_item.ticker_id]) return;
+        
+        auto& data = enhanced_data_pool_[work_item.ticker_id];
+        if (data.empty()) return;
+        
+        // Evaluate all confluences
+        auto evaluations = confluence_registry_->evaluate_ticker(work_item.ticker_id, data);
+        
+        if (!evaluations.empty()) {
+            total_confluence_evaluations_.fetch_add(evaluations.size());
+            
+            // Generate orders based on signals
+            auto orders = generate_confluence_orders(work_item.ticker_id, evaluations, data.latest_price());
+            
+            // Submit orders through risk manager
+            for (const auto& order : orders) {
+                auto risk_assessment = risk_manager_->assess_order_risk(order, "confluence_signal", 
+                                                                      data.latest_price());
+                
+                if (risk_assessment.is_approved()) {
+                    if (!order_queue_.try_enqueue(order)) {
+                        // Order queue full
+                    }
+                } else {
+                    risk_violations_.fetch_add(1);
+                }
+            }
+            
+            // Store results for ML export
+            {
+                std::lock_guard<std::mutex> lock(results_mutex_);
+                batch_results_.push_back(std::move(evaluations));
+            }
+        }
+    }
+    
+    // Process order requests
+    void order_processing_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            OrderRequest request;
+            
+            if (order_queue_.try_dequeue(request)) {
+                OrderResponse response;
+                order_handler_->process_order(request, response);
+                
+                // Record position with risk manager
+                if (response.status == OrderStatus::FILLED) {
+                    auto it = symbol_to_ticker_map_.begin();
+                    std::advance(it, request.ticker_id % symbol_to_ticker_map_.size());
+                    risk_manager_->record_position(request.order_id, response, 
+                                                 it->first, "confluence_signal");
+                }
+                
+                if (!response_queue_.try_enqueue(response)) {
+                    // Response queue full
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(10));
+            }
+        }
+    }
+    
+    // Export ML data periodically
+    void ml_export_loop() {
+        auto last_export = std::chrono::steady_clock::now();
+        
+        while (running_.load(std::memory_order_relaxed)) {
+            auto now = std::chrono::steady_clock::now();
+            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - last_export);
+            
+            if (elapsed >= config_.export_frequency) {
+                export_ml_data();
+                last_export = now;
+            }
+            
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    
+    // Export accumulated ML data
+    void export_ml_data() {
+        std::vector<std::vector<ConfluenceEvaluation>> results_to_export;
+        
+        {
+            std::lock_guard<std::mutex> lock(results_mutex_);
+            if (!batch_results_.empty()) {
+                results_to_export = std::move(batch_results_);
+                batch_results_.clear();
+            }
+        }
+        
+        for (const auto& ticker_results : results_to_export) {
+            if (!ticker_results.empty()) {
+                uint32_t ticker_id = ticker_results[0].ticker_id;
+                if (ticker_active_[ticker_id]) {
+                    result_exporter_->export_confluence_results(
+                        ticker_results, enhanced_data_pool_[ticker_id], 
+                        iqfeed_handler_->get_symbol_mapper());
+                    
+                    total_ml_exports_.fetch_add(1);
+                }
+            }
+        }
+    }
+    
+    // Monitor risk metrics
+    void risk_monitoring_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            // Update market prices for all positions
+            for (const auto& [symbol, ticker_id] : symbol_to_ticker_map_) {
+                if (ticker_active_[ticker_id] && !enhanced_data_pool_[ticker_id].empty()) {
+                    double current_price = enhanced_data_pool_[ticker_id].latest_price();
+                    risk_manager_->update_position_price(ticker_id, current_price);
+                }
+            }
+            
+            // Check for risk violations
+            auto portfolio_risk = risk_manager_->get_portfolio_risk();
+            if (portfolio_risk.current_drawdown > config_.risk_config.max_drawdown_limit) {
+                risk_violations_.fetch_add(1);
+                // Could trigger emergency stop here
+            }
+            
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    }
+};

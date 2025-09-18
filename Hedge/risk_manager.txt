@@ -1,0 +1,651 @@
+// === Phase 5: Risk Manager - Real-time Trading Risk Controls ===
+#pragma once
+
+#include "financial_data.hpp"
+#include "order_handler.hpp"
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+#include <chrono>
+#include <algorithm>
+#include <numeric>
+#include <memory>
+#include <array>
+#include <iostream>
+#include <iomanip>
+
+namespace trading {
+
+// Risk configuration parameters
+struct RiskConfig {
+    // Position limits
+    double max_position_per_confluence = 0.10;    // 10% max per confluence
+    double max_position_per_ticker = 0.25;        // 25% max per ticker
+    double max_portfolio_exposure = 0.90;         // 90% max total exposure
+    
+    // Loss limits
+    double daily_loss_limit = 0.03;               // 3% daily stop loss
+    double max_drawdown_limit = 0.08;             // 8% max drawdown
+    double intraday_volatility_limit = 0.05;      // 5% volatility circuit breaker
+    
+    // Time-based limits
+    size_t max_orders_per_second = 100;           // Order rate limiting
+    size_t max_orders_per_minute = 1000;
+    std::chrono::seconds position_hold_time{60};  // Minimum position hold time
+    
+    // Risk calculation thresholds
+    double correlation_limit = 0.80;              // Max correlation between positions
+    double concentration_limit = 0.30;            // Max concentration in single asset class
+    double leverage_limit = 2.0;                  // Max leverage ratio
+    
+    RiskConfig() = default;
+};
+
+// Position tracking
+struct Position {
+    uint32_t ticker_id;
+    std::string symbol;
+    std::string confluence_name;
+    
+    double entry_price;
+    double current_price;
+    double quantity;
+    double notional_value;
+    
+    std::chrono::system_clock::time_point entry_time;
+    std::chrono::system_clock::time_point last_update;
+    
+    // P&L tracking
+    double realized_pnl = 0.0;
+    double unrealized_pnl = 0.0;
+    double total_pnl = 0.0;
+    
+    // Risk metrics
+    double var_contribution = 0.0;    // Value at Risk contribution
+    double beta = 1.0;                // Market beta
+    double volatility = 0.0;          // Position volatility
+    
+    Position() = default;
+    Position(uint32_t tid, const std::string& sym, const std::string& conf_name,
+             double price, double qty)
+        : ticker_id(tid), symbol(sym), confluence_name(conf_name)
+        , entry_price(price), current_price(price), quantity(qty)
+        , notional_value(price * qty)
+        , entry_time(std::chrono::system_clock::now())
+        , last_update(entry_time) {}
+    
+    void update_price(double new_price) {
+        current_price = new_price;
+        unrealized_pnl = (current_price - entry_price) * quantity;
+        total_pnl = realized_pnl + unrealized_pnl;
+        last_update = std::chrono::system_clock::now();
+    }
+    
+    double get_exposure() const {
+        return std::abs(notional_value);
+    }
+    
+    double get_pnl_percentage() const {
+        return entry_price > 0 ? total_pnl / (entry_price * std::abs(quantity)) : 0.0;
+    }
+};
+
+// Portfolio-level risk metrics
+struct PortfolioRisk {
+    double total_exposure = 0.0;
+    double total_pnl = 0.0;
+    double daily_pnl = 0.0;
+    double max_drawdown = 0.0;
+    double current_drawdown = 0.0;
+    
+    double portfolio_var = 0.0;        // Value at Risk
+    double portfolio_volatility = 0.0; // Portfolio volatility
+    double sharpe_ratio = 0.0;         // Risk-adjusted return
+    
+    size_t total_positions = 0;
+    size_t active_confluences = 0;
+    
+    // Concentration metrics
+    double max_ticker_concentration = 0.0;
+    double max_confluence_concentration = 0.0;
+    
+    void reset_daily() {
+        daily_pnl = 0.0;
+    }
+};
+
+// Order risk assessment result
+enum class RiskDecision : uint8_t {
+    APPROVED = 0,
+    REJECTED_POSITION_LIMIT = 1,
+    REJECTED_LOSS_LIMIT = 2,
+    REJECTED_CORRELATION = 3,
+    REJECTED_CONCENTRATION = 4,
+    REJECTED_RATE_LIMIT = 5,
+    REJECTED_VOLATILITY = 6,
+    APPROVED_REDUCED_SIZE = 7
+};
+
+struct RiskAssessment {
+    RiskDecision decision;
+    double original_quantity;
+    double approved_quantity;
+    std::string rejection_reason;
+    double risk_score;
+    std::chrono::nanoseconds processing_time;
+    
+    RiskAssessment(RiskDecision d = RiskDecision::APPROVED)
+        : decision(d), original_quantity(0.0), approved_quantity(0.0), risk_score(0.0) {}
+    
+    bool is_approved() const {
+        return decision == RiskDecision::APPROVED || decision == RiskDecision::APPROVED_REDUCED_SIZE;
+    }
+};
+
+// Rate limiting for order submissions
+class OrderRateLimiter {
+private:
+    std::array<std::atomic<size_t>, 60> orders_per_second_;  // Circular buffer for 60 seconds
+    std::atomic<size_t> current_second_index_{0};
+    std::atomic<size_t> total_orders_this_minute_{0};
+    
+    std::chrono::system_clock::time_point last_reset_time_;
+    mutable std::mutex reset_mutex_;
+    
+public:
+    OrderRateLimiter() {
+        for (auto& counter : orders_per_second_) {
+            counter.store(0);
+        }
+        last_reset_time_ = std::chrono::system_clock::now();
+    }
+    
+    bool check_rate_limit(const RiskConfig& config) {
+        update_counters();
+        
+        size_t current_second = current_second_index_.load();
+        size_t orders_this_second = orders_per_second_[current_second].load();
+        size_t orders_this_minute = total_orders_this_minute_.load();
+        
+        // Check per-second limit
+        if (orders_this_second >= config.max_orders_per_second) {
+            return false;
+        }
+        
+        // Check per-minute limit
+        if (orders_this_minute >= config.max_orders_per_minute) {
+            return false;
+        }
+        
+        return true;
+    }
+    
+    void record_order() {
+        update_counters();
+        
+        size_t current_second = current_second_index_.load();
+        orders_per_second_[current_second].fetch_add(1);
+        total_orders_this_minute_.fetch_add(1);
+    }
+
+private:
+    void update_counters() {
+        auto now = std::chrono::system_clock::now();
+        auto seconds_since_epoch = std::chrono::duration_cast<std::chrono::seconds>(
+            now.time_since_epoch()).count();
+        
+        size_t new_second_index = seconds_since_epoch % 60;
+        size_t old_index = current_second_index_.exchange(new_second_index);
+        
+        // Reset counter if we've moved to a new second
+        if (new_second_index != old_index) {
+            orders_per_second_[new_second_index].store(0);
+            
+            // Recalculate minute total
+            size_t new_total = 0;
+            for (const auto& counter : orders_per_second_) {
+                new_total += counter.load();
+            }
+            total_orders_this_minute_.store(new_total);
+        }
+    }
+};
+
+// Main Risk Manager class
+class RiskManager {
+private:
+    RiskConfig config_;
+    
+    // Position tracking
+    std::unordered_map<uint64_t, Position> positions_;  // order_id -> position
+    std::unordered_map<uint32_t, std::vector<uint64_t>> ticker_positions_;  // ticker_id -> order_ids
+    std::unordered_map<std::string, std::vector<uint64_t>> confluence_positions_;  // confluence -> order_ids
+    mutable std::mutex positions_mutex_;
+    
+    // Portfolio metrics
+    PortfolioRisk portfolio_risk_;
+    mutable std::mutex portfolio_mutex_;
+    
+    // Rate limiting
+    OrderRateLimiter rate_limiter_;
+    
+    // Risk monitoring
+    std::atomic<uint64_t> total_risk_checks_{0};
+    std::atomic<uint64_t> orders_rejected_{0};
+    std::atomic<uint64_t> orders_approved_{0};
+    std::atomic<uint64_t> orders_size_reduced_{0};
+    std::atomic<uint64_t> risk_violations_{0};
+    
+    // Performance tracking
+    std::atomic<uint64_t> total_risk_processing_time_ns_{0};
+    std::atomic<uint64_t> max_risk_processing_time_ns_{0};
+    
+    // Daily reset tracking
+    std::chrono::system_clock::time_point last_daily_reset_;
+    
+public:
+    explicit RiskManager(const RiskConfig& config = RiskConfig{})
+        : config_(config), last_daily_reset_(std::chrono::system_clock::now()) {}
+    
+    // Main risk assessment function - must complete in <50μs
+    RiskAssessment assess_order_risk(const OrderRequest& order, 
+                                   const std::string& confluence_name = "",
+                                   double current_market_price = 0.0) {
+        auto start_time = std::chrono::steady_clock::now();
+        
+        RiskAssessment assessment;
+        assessment.original_quantity = order.quantity;
+        assessment.approved_quantity = order.quantity;
+        
+        total_risk_checks_.fetch_add(1);
+        
+        try {
+            // 1. Rate limiting check (fastest check first)
+            if (!rate_limiter_.check_rate_limit(config_)) {
+                assessment.decision = RiskDecision::REJECTED_RATE_LIMIT;
+                assessment.rejection_reason = "Order rate limit exceeded";
+                assessment.approved_quantity = 0.0;
+                orders_rejected_.fetch_add(1);
+                return finalize_assessment(assessment, start_time);
+            }
+            
+            // 2. Portfolio exposure check
+            double order_notional = order.price * order.quantity;
+            if (!check_portfolio_exposure(order_notional)) {
+                assessment.decision = RiskDecision::REJECTED_POSITION_LIMIT;
+                assessment.rejection_reason = "Portfolio exposure limit exceeded";
+                assessment.approved_quantity = 0.0;
+                orders_rejected_.fetch_add(1);
+                return finalize_assessment(assessment, start_time);
+            }
+            
+            // 3. Position size limits
+            auto size_result = check_position_limits(order, confluence_name);
+            if (size_result.first == 0.0) {
+                assessment.decision = RiskDecision::REJECTED_POSITION_LIMIT;
+                assessment.rejection_reason = size_result.second;
+                assessment.approved_quantity = 0.0;
+                orders_rejected_.fetch_add(1);
+                return finalize_assessment(assessment, start_time);
+            }
+            
+            // 4. Loss limit checks
+            if (!check_loss_limits()) {
+                assessment.decision = RiskDecision::REJECTED_LOSS_LIMIT;
+                assessment.rejection_reason = "Daily loss or drawdown limit exceeded";
+                assessment.approved_quantity = 0.0;
+                orders_rejected_.fetch_add(1);
+                return finalize_assessment(assessment, start_time);
+            }
+            
+            // 5. Concentration and correlation checks
+            if (!check_concentration_limits(order.ticker_id, confluence_name, order_notional)) {
+                assessment.decision = RiskDecision::REJECTED_CONCENTRATION;
+                assessment.rejection_reason = "Concentration or correlation limit exceeded";
+                assessment.approved_quantity = 0.0;
+                orders_rejected_.fetch_add(1);
+                return finalize_assessment(assessment, start_time);
+            }
+            
+            // 6. Volatility circuit breaker
+            if (current_market_price > 0.0 && !check_volatility_limits(order.ticker_id, current_market_price)) {
+                assessment.decision = RiskDecision::REJECTED_VOLATILITY;
+                assessment.rejection_reason = "Volatility circuit breaker triggered";
+                assessment.approved_quantity = 0.0;
+                orders_rejected_.fetch_add(1);
+                return finalize_assessment(assessment, start_time);
+            }
+            
+            // Order approved - check if size needs to be reduced
+            if (size_result.first < order.quantity) {
+                assessment.decision = RiskDecision::APPROVED_REDUCED_SIZE;
+                assessment.approved_quantity = size_result.first;
+                orders_size_reduced_.fetch_add(1);
+            } else {
+                assessment.decision = RiskDecision::APPROVED;
+                orders_approved_.fetch_add(1);
+            }
+            
+            // Calculate risk score
+            assessment.risk_score = calculate_risk_score(order, confluence_name);
+            
+        } catch (const std::exception& e) {
+            assessment.decision = RiskDecision::REJECTED_POSITION_LIMIT;
+            assessment.rejection_reason = "Risk assessment error: " + std::string(e.what());
+            assessment.approved_quantity = 0.0;
+            orders_rejected_.fetch_add(1);
+        }
+        
+        return finalize_assessment(assessment, start_time);
+    }
+    
+    // Record new position
+    void record_position(uint64_t order_id, const OrderResponse& response, 
+                        const std::string& symbol, const std::string& confluence_name) {
+        if (response.status != OrderStatus::FILLED && response.status != OrderStatus::PARTIAL_FILL) {
+            return;
+        }
+        
+        std::lock_guard<std::mutex> lock(positions_mutex_);
+        
+        Position position(response.order_id, symbol, confluence_name,
+                         response.executed_price, response.executed_quantity);
+        
+        positions_[order_id] = std::move(position);
+        ticker_positions_[response.order_id].push_back(order_id);
+        confluence_positions_[confluence_name].push_back(order_id);
+        
+        rate_limiter_.record_order();
+        update_portfolio_metrics();
+    }
+    
+    // Update position with current market price
+    void update_position_price(uint32_t ticker_id, double current_price) {
+        std::lock_guard<std::mutex> lock(positions_mutex_);
+        
+        auto it = ticker_positions_.find(ticker_id);
+        if (it != ticker_positions_.end()) {
+            for (uint64_t order_id : it->second) {
+                auto pos_it = positions_.find(order_id);
+                if (pos_it != positions_.end()) {
+                    pos_it->second.update_price(current_price);
+                }
+            }
+            update_portfolio_metrics();
+        }
+    }
+    
+    // Close position
+    void close_position(uint64_t order_id, double close_price) {
+        std::lock_guard<std::mutex> lock(positions_mutex_);
+        
+        auto it = positions_.find(order_id);
+        if (it != positions_.end()) {
+            Position& pos = it->second;
+            pos.realized_pnl = (close_price - pos.entry_price) * pos.quantity;
+            pos.unrealized_pnl = 0.0;
+            pos.total_pnl = pos.realized_pnl;
+            
+            // Remove from tracking maps
+            auto ticker_it = ticker_positions_.find(pos.ticker_id);
+            if (ticker_it != ticker_positions_.end()) {
+                auto& order_ids = ticker_it->second;
+                order_ids.erase(std::remove(order_ids.begin(), order_ids.end(), order_id), order_ids.end());
+            }
+            
+            auto conf_it = confluence_positions_.find(pos.confluence_name);
+            if (conf_it != confluence_positions_.end()) {
+                auto& order_ids = conf_it->second;
+                order_ids.erase(std::remove(order_ids.begin(), order_ids.end(), order_id), order_ids.end());
+            }
+            
+            positions_.erase(it);
+            update_portfolio_metrics();
+        }
+    }
+    
+    // Get current portfolio risk metrics
+    PortfolioRisk get_portfolio_risk() const {
+        std::lock_guard<std::mutex> lock(portfolio_mutex_);
+        return portfolio_risk_;
+    }
+    
+    // Get risk statistics
+    void print_risk_statistics() const {
+        std::cout << "\n=== Risk Manager Statistics ===\n";
+        std::cout << "Total risk checks: " << total_risk_checks_.load() << "\n";
+        std::cout << "Orders approved: " << orders_approved_.load() << "\n";
+        std::cout << "Orders rejected: " << orders_rejected_.load() << "\n";
+        std::cout << "Orders size-reduced: " << orders_size_reduced_.load() << "\n";
+        std::cout << "Risk violations: " << risk_violations_.load() << "\n";
+        
+        uint64_t total_time = total_risk_processing_time_ns_.load();
+        uint64_t total_checks = total_risk_checks_.load();
+        if (total_checks > 0) {
+            double avg_time_us = static_cast<double>(total_time) / total_checks / 1000.0;
+            double max_time_us = static_cast<double>(max_risk_processing_time_ns_.load()) / 1000.0;
+            std::cout << "Average risk check time: " << std::fixed << std::setprecision(2) << avg_time_us << "μs\n";
+            std::cout << "Maximum risk check time: " << std::fixed << std::setprecision(2) << max_time_us << "μs\n";
+        }
+        
+        auto portfolio_risk = get_portfolio_risk();
+        std::cout << "\n=== Portfolio Risk Metrics ===\n";
+        std::cout << "Total exposure: $" << std::fixed << std::setprecision(2) << portfolio_risk.total_exposure << "\n";
+        std::cout << "Total P&L: $" << std::fixed << std::setprecision(2) << portfolio_risk.total_pnl << "\n";
+        std::cout << "Daily P&L: $" << std::fixed << std::setprecision(2) << portfolio_risk.daily_pnl << "\n";
+        std::cout << "Current drawdown: " << std::fixed << std::setprecision(2) << (portfolio_risk.current_drawdown * 100) << "%\n";
+        std::cout << "Max drawdown: " << std::fixed << std::setprecision(2) << (portfolio_risk.max_drawdown * 100) << "%\n";
+        std::cout << "Active positions: " << portfolio_risk.total_positions << "\n";
+        std::cout << "Active confluences: " << portfolio_risk.active_confluences << "\n";
+    }
+    
+    // Update risk configuration
+    void update_config(const RiskConfig& new_config) {
+        config_ = new_config;
+    }
+    
+    // Daily reset function
+    void perform_daily_reset() {
+        std::lock_guard<std::mutex> lock(portfolio_mutex_);
+        portfolio_risk_.reset_daily();
+        last_daily_reset_ = std::chrono::system_clock::now();
+    }
+    
+    // Emergency stop - reject all new orders
+    void emergency_stop() {
+        config_.max_portfolio_exposure = 0.0;  // Effectively stops all new orders
+        risk_violations_.fetch_add(1);
+    }
+
+private:
+    RiskAssessment finalize_assessment(RiskAssessment& assessment, 
+                                     std::chrono::steady_clock::time_point start_time) {
+        auto end_time = std::chrono::steady_clock::now();
+        auto processing_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            end_time - start_time);
+        
+        assessment.processing_time = processing_time;
+        
+        // Update performance metrics
+        total_risk_processing_time_ns_.fetch_add(processing_time.count());
+        
+        uint64_t current_max = max_risk_processing_time_ns_.load();
+        uint64_t new_time = processing_time.count();
+        while (new_time > current_max && 
+               !max_risk_processing_time_ns_.compare_exchange_weak(current_max, new_time)) {
+            // Retry
+        }
+        
+        return assessment;
+    }
+    
+    bool check_portfolio_exposure(double additional_notional) const {
+        std::lock_guard<std::mutex> lock(portfolio_mutex_);
+        double total_exposure = portfolio_risk_.total_exposure + std::abs(additional_notional);
+        
+        // Assuming $10M portfolio for percentage calculations
+        const double PORTFOLIO_VALUE = 10000000.0;
+        return (total_exposure / PORTFOLIO_VALUE) <= config_.max_portfolio_exposure;
+    }
+    
+    std::pair<double, std::string> check_position_limits(const OrderRequest& order, 
+                                                        const std::string& confluence_name) const {
+        std::lock_guard<std::mutex> lock(positions_mutex_);
+        
+        double order_notional = std::abs(order.price * order.quantity);
+        const double PORTFOLIO_VALUE = 10000000.0;  // $10M portfolio
+        
+        // Check confluence-level exposure
+        double confluence_exposure = 0.0;
+        auto conf_it = confluence_positions_.find(confluence_name);
+        if (conf_it != confluence_positions_.end()) {
+            for (uint64_t order_id : conf_it->second) {
+                auto pos_it = positions_.find(order_id);
+                if (pos_it != positions_.end()) {
+                    confluence_exposure += pos_it->second.get_exposure();
+                }
+            }
+        }
+        
+        double max_confluence_notional = PORTFOLIO_VALUE * config_.max_position_per_confluence;
+        if (confluence_exposure + order_notional > max_confluence_notional) {
+            double available = std::max(0.0, max_confluence_notional - confluence_exposure);
+            double reduced_quantity = available / order.price;
+            
+            if (reduced_quantity < order.quantity * 0.1) {  // Less than 10% of original
+                return {0.0, "Confluence position limit exceeded"};
+            }
+            return {reduced_quantity, "Reduced due to confluence limit"};
+        }
+        
+        // Check ticker-level exposure
+        double ticker_exposure = 0.0;
+        auto ticker_it = ticker_positions_.find(order.ticker_id);
+        if (ticker_it != ticker_positions_.end()) {
+            for (uint64_t order_id : ticker_it->second) {
+                auto pos_it = positions_.find(order_id);
+                if (pos_it != positions_.end()) {
+                    ticker_exposure += pos_it->second.get_exposure();
+                }
+            }
+        }
+        
+        double max_ticker_notional = PORTFOLIO_VALUE * config_.max_position_per_ticker;
+        if (ticker_exposure + order_notional > max_ticker_notional) {
+            double available = std::max(0.0, max_ticker_notional - ticker_exposure);
+            double reduced_quantity = available / order.price;
+            
+            if (reduced_quantity < order.quantity * 0.1) {
+                return {0.0, "Ticker position limit exceeded"};
+            }
+            return {reduced_quantity, "Reduced due to ticker limit"};
+        }
+        
+        return {order.quantity, "Approved"};
+    }
+    
+    bool check_loss_limits() const {
+        std::lock_guard<std::mutex> lock(portfolio_mutex_);
+        
+        const double PORTFOLIO_VALUE = 10000000.0;
+        
+        // Check daily loss limit
+        double daily_loss_pct = std::abs(std::min(0.0, portfolio_risk_.daily_pnl)) / PORTFOLIO_VALUE;
+        if (daily_loss_pct > config_.daily_loss_limit) {
+            return false;
+        }
+        
+        // Check maximum drawdown
+        if (portfolio_risk_.current_drawdown > config_.max_drawdown_limit) {
+            return false;
+        }
+        
+        return true;
+    }
+    
+    bool check_concentration_limits(uint32_t ticker_id, const std::string& confluence_name, 
+                                  double order_notional) const {
+        std::lock_guard<std::mutex> lock(positions_mutex_);
+        
+        // Simple concentration check - could be enhanced with correlation analysis
+        const double PORTFOLIO_VALUE = 10000000.0;
+        
+        // Check if adding this order would create excessive concentration
+        double confluence_exposure = order_notional;
+        auto conf_it = confluence_positions_.find(confluence_name);
+        if (conf_it != confluence_positions_.end()) {
+            for (uint64_t order_id : conf_it->second) {
+                auto pos_it = positions_.find(order_id);
+                if (pos_it != positions_.end()) {
+                    confluence_exposure += pos_it->second.get_exposure();
+                }
+            }
+        }
+        
+        return (confluence_exposure / PORTFOLIO_VALUE) <= config_.concentration_limit;
+    }
+    
+    bool check_volatility_limits(uint32_t ticker_id, double current_price) const {
+        // Simple volatility check - in production would use more sophisticated models
+        // For now, just check if price movement is within reasonable bounds
+        return true;  // Placeholder
+    }
+    
+    double calculate_risk_score(const OrderRequest& order, const std::string& confluence_name) const {
+        // Simple risk scoring - could be enhanced with sophisticated models
+        double score = 0.0;
+        
+        double notional = std::abs(order.price * order.quantity);
+        const double PORTFOLIO_VALUE = 10000000.0;
+        
+        // Position size component
+        score += (notional / PORTFOLIO_VALUE) * 100.0;
+        
+        // Volatility component (placeholder)
+        score += 10.0;
+        
+        // Concentration component
+        std::lock_guard<std::mutex> lock(positions_mutex_);
+        auto conf_it = confluence_positions_.find(confluence_name);
+        if (conf_it != confluence_positions_.end() && !conf_it->second.empty()) {
+            score += 15.0;  // Penalty for adding to existing confluence position
+        }
+        
+        return std::min(100.0, score);
+    }
+    
+    void update_portfolio_metrics() {
+        // This function is called while positions_mutex_ is held
+        portfolio_risk_.total_exposure = 0.0;
+        portfolio_risk_.total_pnl = 0.0;
+        portfolio_risk_.total_positions = positions_.size();
+        
+        std::unordered_set<std::string> unique_confluences;
+        
+        for (const auto& [order_id, position] : positions_) {
+            portfolio_risk_.total_exposure += position.get_exposure();
+            portfolio_risk_.total_pnl += position.total_pnl;
+            unique_confluences.insert(position.confluence_name);
+        }
+        
+        portfolio_risk_.active_confluences = unique_confluences.size();
+        
+        // Update daily P&L (simplified)
+        portfolio_risk_.daily_pnl = portfolio_risk_.total_pnl;
+        
+        // Update drawdown
+        static double peak_portfolio_value = 10000000.0;  // Starting value
+        double current_value = 10000000.0 + portfolio_risk_.total_pnl;
+        
+        if (current_value > peak_portfolio_value) {
+            peak_portfolio_value = current_value;
+            portfolio_risk_.current_drawdown = 0.0;
+        } else {
+            portfolio_risk_.current_drawdown = (peak_portfolio_value - current_value) / peak_portfolio_value;
+            portfolio_risk_.max_drawdown = std::max(portfolio_risk_.max_drawdown, portfolio_risk_.current_drawdown);
+        }
+    }
+};
+
+} // namespace trading

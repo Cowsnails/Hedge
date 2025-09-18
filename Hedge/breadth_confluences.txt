@@ -1,0 +1,943 @@
+// === Phase 6C: Breadth Confluences - Market Internals and Breadth Analysis ===
+#pragma once
+
+#include "financial_data.hpp"
+#include <immintrin.h>
+#include <algorithm>
+#include <cmath>
+#include <array>
+#include <deque>
+#include <numeric>
+#include <unordered_map>
+
+namespace trading {
+
+// Forward declaration from momentum_confluences.hpp
+template<typename Derived>
+class ConfluenceBase {
+public:
+    constexpr bool signal(const FinancialDataSoA& data) const noexcept {
+        return static_cast<const Derived*>(this)->signal_impl(data);
+    }
+    
+    constexpr double value(const FinancialDataSoA& data) const noexcept {
+        return static_cast<const Derived*>(this)->value_impl(data);
+    }
+    
+    constexpr const char* name() const noexcept {
+        return static_cast<const Derived*>(this)->name_impl();
+    }
+};
+
+// Stub for market internals data provider
+class MarketInternalsProvider {
+private:
+    mutable std::unordered_map<std::string, double> cached_values_;
+    mutable int tick_counter_ = 0;
+    
+public:
+    double get_market_internal(const std::string& name) const noexcept {
+        tick_counter_++;
+        
+        // Simulate realistic market internal data
+        if (name == "ADVANCE_COUNT") {
+            return 1500.0 + ((rand() % 1000) - 500); // NYSE advances (500-2500)
+        } else if (name == "DECLINE_COUNT") {
+            return 1000.0 + ((rand() % 1000) - 500); // NYSE declines (500-2000)
+        } else if (name == "UP_VOLUME") {
+            return 2000000000.0 + ((rand() % 1000000000) - 500000000); // Up volume
+        } else if (name == "DOWN_VOLUME") {
+            return 1500000000.0 + ((rand() % 1000000000) - 500000000); // Down volume
+        } else if (name == "TICK_INDEX") {
+            return ((rand() % 2000) - 1000); // NYSE TICK (-1000 to +1000)
+        } else if (name == "NEW_HIGHS") {
+            return 50.0 + (rand() % 200); // New highs (50-250)
+        } else if (name == "NEW_LOWS") {
+            return 20.0 + (rand() % 100); // New lows (20-120)
+        } else if (name == "SPX_PRICE") {
+            return 4500.0 + ((rand() % 1000) - 500) / 10.0; // SPX price simulation
+        } else if (name == "RSP_PRICE") {
+            return 150.0 + ((rand() % 100) - 50) / 10.0; // Equal weight SPX simulation
+        }
+        
+        // Default fallback
+        auto& val = cached_values_[name];
+        val += ((rand() % 200) - 100) / 10000.0; // Random walk
+        return val;
+    }
+};
+
+// Global market internals provider
+static MarketInternalsProvider g_internals_provider;
+
+// Helper functions for breadth calculations
+namespace breadth_stats {
+
+// Calculate exponential moving average
+inline double calculate_ema(double current_value, double prev_ema, double alpha) noexcept {
+    return alpha * current_value + (1.0 - alpha) * prev_ema;
+}
+
+// Calculate rate of change
+inline double calculate_roc(const std::deque<double>& data, int periods) noexcept {
+    if (data.size() < static_cast<size_t>(periods + 1)) return 0.0;
+    
+    double current = data.back();
+    double previous = data[data.size() - periods - 1];
+    
+    return previous != 0.0 ? (current - previous) / previous * 100.0 : 0.0;
+}
+
+// Calculate percentile rank
+inline double calculate_percentile_rank(const std::deque<double>& data, double value) noexcept {
+    if (data.empty()) return 50.0;
+    
+    std::vector<double> sorted_data(data.begin(), data.end());
+    std::sort(sorted_data.begin(), sorted_data.end());
+    
+    auto it = std::lower_bound(sorted_data.begin(), sorted_data.end(), value);
+    size_t rank = std::distance(sorted_data.begin(), it);
+    
+    return (static_cast<double>(rank) / sorted_data.size()) * 100.0;
+}
+
+} // namespace breadth_stats
+
+// ============================================================================
+// 1. Advance/Decline Line Confluence
+// Formula: A/D_Line = Cumulative(Advances - Declines)
+// Signal: A/D line divergence from price action
+// ============================================================================
+class AdvanceDeclineLineConfluence : public ConfluenceBase<AdvanceDeclineLineConfluence> {
+private:
+    static constexpr int AD_WINDOW = 200;
+    static constexpr double DIVERGENCE_THRESHOLD = 0.05; // 5% divergence
+    
+    mutable double ad_line_ = 0.0;
+    mutable std::deque<double> ad_line_history_;
+    mutable std::deque<double> price_history_;
+    mutable double ad_trend_ = 0.0;
+    mutable double price_trend_ = 0.0;
+    
+    void update_ad_line(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        double advances = g_internals_provider.get_market_internal("ADVANCE_COUNT");
+        double declines = g_internals_provider.get_market_internal("DECLINE_COUNT");
+        
+        // Update cumulative A/D line
+        ad_line_ += (advances - declines);
+        
+        ad_line_history_.push_back(ad_line_);
+        price_history_.push_back(current_price);
+        
+        if (ad_line_history_.size() > AD_WINDOW) {
+            ad_line_history_.pop_front();
+            price_history_.pop_front();
+        }
+        
+        // Calculate trends (20-period ROC)
+        if (ad_line_history_.size() >= 21) {
+            ad_trend_ = breadth_stats::calculate_roc(ad_line_history_, 20);
+            price_trend_ = breadth_stats::calculate_roc(price_history_, 20);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_ad_line(data);
+        
+        // Signal on divergence between A/D line and price trends
+        if (ad_line_history_.size() >= 21) {
+            double trend_diff = std::abs(ad_trend_ - price_trend_);
+            return trend_diff > DIVERGENCE_THRESHOLD * 100.0;
+        }
+        return false;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_ad_line(data);
+        return ad_line_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Advance_Decline_Line";
+    }
+};
+
+// ============================================================================
+// 2. Up/Down Volume Ratio Confluence
+// Formula: UV/DV_Ratio = Up_Volume / Down_Volume
+// Signal: Extreme ratios (>2.0 or <0.5) indicate strong breadth
+// ============================================================================
+class UpDownVolumeRatioConfluence : public ConfluenceBase<UpDownVolumeRatioConfluence> {
+private:
+    static constexpr int VOLUME_WINDOW = 50;
+    static constexpr double HIGH_RATIO_THRESHOLD = 2.0;
+    static constexpr double LOW_RATIO_THRESHOLD = 0.5;
+    
+    mutable std::deque<double> volume_ratios_;
+    mutable double current_ratio_ = 1.0;
+    mutable double ratio_percentile_ = 50.0;
+    
+    void update_volume_ratio(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double up_volume = g_internals_provider.get_market_internal("UP_VOLUME");
+        double down_volume = g_internals_provider.get_market_internal("DOWN_VOLUME");
+        
+        current_ratio_ = down_volume > 0.0 ? up_volume / down_volume : 1.0;
+        
+        volume_ratios_.push_back(current_ratio_);
+        if (volume_ratios_.size() > VOLUME_WINDOW) {
+            volume_ratios_.pop_front();
+        }
+        
+        if (volume_ratios_.size() >= 20) {
+            ratio_percentile_ = breadth_stats::calculate_percentile_rank(volume_ratios_, current_ratio_);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_volume_ratio(data);
+        return current_ratio_ > HIGH_RATIO_THRESHOLD || current_ratio_ < LOW_RATIO_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_volume_ratio(data);
+        return current_ratio_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "UpDown_Volume_Ratio";
+    }
+};
+
+// ============================================================================
+// 3. NYSE Tick Index Confluence
+// Formula: TICK = Stocks_Upticking - Stocks_Downticking
+// Signal: Extreme readings (>+800 or <-800) indicate sentiment extremes
+// ============================================================================
+class NYSETickIndexConfluence : public ConfluenceBase<NYSETickIndexConfluence> {
+private:
+    static constexpr int TICK_WINDOW = 100;
+    static constexpr double EXTREME_POSITIVE_THRESHOLD = 800.0;
+    static constexpr double EXTREME_NEGATIVE_THRESHOLD = -800.0;
+    
+    mutable std::deque<double> tick_history_;
+    mutable double current_tick_ = 0.0;
+    mutable double tick_ema_ = 0.0;
+    mutable double tick_momentum_ = 0.0;
+    
+    void update_tick_index(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        current_tick_ = g_internals_provider.get_market_internal("TICK_INDEX");
+        
+        tick_history_.push_back(current_tick_);
+        if (tick_history_.size() > TICK_WINDOW) {
+            tick_history_.pop_front();
+        }
+        
+        // Calculate 10-period EMA of TICK
+        if (tick_history_.size() >= 2) {
+            if (tick_ema_ == 0.0) {
+                tick_ema_ = current_tick_;
+            } else {
+                tick_ema_ = breadth_stats::calculate_ema(current_tick_, tick_ema_, 0.2);
+            }
+            
+            // Calculate momentum (5-period ROC)
+            if (tick_history_.size() >= 6) {
+                tick_momentum_ = breadth_stats::calculate_roc(tick_history_, 5);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_tick_index(data);
+        return current_tick_ > EXTREME_POSITIVE_THRESHOLD || 
+               current_tick_ < EXTREME_NEGATIVE_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_tick_index(data);
+        return current_tick_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "NYSE_Tick_Index";
+    }
+};
+
+// ============================================================================
+// 4. McClellan Oscillator Confluence
+// Formula: MCCO = EMA19(A-D) - EMA39(A-D)
+// Signal: Zero line crosses and extreme readings (>100 or <-100)
+// ============================================================================
+class McClellanOscillatorConfluence : public ConfluenceBase<McClellanOscillatorConfluence> {
+private:
+    static constexpr double ALPHA_19 = 2.0 / 20.0; // 19-day EMA alpha
+    static constexpr double ALPHA_39 = 2.0 / 40.0; // 39-day EMA alpha
+    static constexpr double EXTREME_THRESHOLD = 100.0;
+    
+    mutable double ema_19_ = 0.0;
+    mutable double ema_39_ = 0.0;
+    mutable double oscillator_ = 0.0;
+    mutable double prev_oscillator_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_mcclellan(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double advances = g_internals_provider.get_market_internal("ADVANCE_COUNT");
+        double declines = g_internals_provider.get_market_internal("DECLINE_COUNT");
+        double net_advances = advances - declines;
+        
+        if (!initialized_) {
+            ema_19_ = net_advances;
+            ema_39_ = net_advances;
+            initialized_ = true;
+        } else {
+            ema_19_ = breadth_stats::calculate_ema(net_advances, ema_19_, ALPHA_19);
+            ema_39_ = breadth_stats::calculate_ema(net_advances, ema_39_, ALPHA_39);
+        }
+        
+        prev_oscillator_ = oscillator_;
+        oscillator_ = ema_19_ - ema_39_;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_mcclellan(data);
+        
+        // Signal on zero line cross or extreme readings
+        bool zero_cross = (prev_oscillator_ < 0.0 && oscillator_ > 0.0) ||
+                         (prev_oscillator_ > 0.0 && oscillator_ < 0.0);
+        bool extreme_reading = std::abs(oscillator_) > EXTREME_THRESHOLD;
+        
+        return zero_cross || extreme_reading;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_mcclellan(data);
+        return oscillator_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "McClellan_Oscillator";
+    }
+};
+
+// ============================================================================
+// 5. McClellan Summation Index Confluence
+// Formula: MCSI = Cumulative_Sum(McClellan_Oscillator)
+// Signal: Trend changes and extreme readings (>1000 or <-1000)
+// ============================================================================
+class McClellanSummationIndexConfluence : public ConfluenceBase<McClellanSummationIndexConfluence> {
+private:
+    static constexpr int MCSI_WINDOW = 200;
+    static constexpr double EXTREME_THRESHOLD = 1000.0;
+    
+    mutable double summation_index_ = 0.0;
+    mutable std::deque<double> mcsi_history_;
+    mutable McClellanOscillatorConfluence mcco_;
+    mutable double mcsi_trend_ = 0.0;
+    
+    void update_summation_index(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double oscillator_value = mcco_.value_impl(data);
+        summation_index_ += oscillator_value;
+        
+        mcsi_history_.push_back(summation_index_);
+        if (mcsi_history_.size() > MCSI_WINDOW) {
+            mcsi_history_.pop_front();
+        }
+        
+        // Calculate 20-period trend
+        if (mcsi_history_.size() >= 21) {
+            mcsi_trend_ = breadth_stats::calculate_roc(mcsi_history_, 20);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_summation_index(data);
+        
+        return std::abs(summation_index_) > EXTREME_THRESHOLD ||
+               std::abs(mcsi_trend_) > 10.0; // 10% trend change
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_summation_index(data);
+        return summation_index_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "McClellan_Summation_Index";
+    }
+};
+
+// ============================================================================
+// 6. TRIN (Arms Index) Confluence
+// Formula: TRIN = (Advances/Declines) / (Up_Volume/Down_Volume)
+// Signal: Extreme readings (>2.0 oversold, <0.5 overbought)
+// ============================================================================
+class TRINConfluence : public ConfluenceBase<TRINConfluence> {
+private:
+    static constexpr int TRIN_WINDOW = 50;
+    static constexpr double OVERSOLD_THRESHOLD = 2.0;
+    static constexpr double OVERBOUGHT_THRESHOLD = 0.5;
+    
+    mutable std::deque<double> trin_history_;
+    mutable double current_trin_ = 1.0;
+    mutable double trin_sma_ = 1.0;
+    
+    void update_trin(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double advances = g_internals_provider.get_market_internal("ADVANCE_COUNT");
+        double declines = g_internals_provider.get_market_internal("DECLINE_COUNT");
+        double up_volume = g_internals_provider.get_market_internal("UP_VOLUME");
+        double down_volume = g_internals_provider.get_market_internal("DOWN_VOLUME");
+        
+        // TRIN = (Advances/Declines) / (Up_Volume/Down_Volume)
+        double ad_ratio = declines > 0.0 ? advances / declines : 1.0;
+        double volume_ratio = down_volume > 0.0 ? up_volume / down_volume : 1.0;
+        
+        current_trin_ = volume_ratio > 0.0 ? ad_ratio / volume_ratio : 1.0;
+        
+        trin_history_.push_back(current_trin_);
+        if (trin_history_.size() > TRIN_WINDOW) {
+            trin_history_.pop_front();
+        }
+        
+        // Calculate 10-period SMA
+        if (trin_history_.size() >= 10) {
+            auto last_10 = std::deque<double>(trin_history_.end() - 10, trin_history_.end());
+            trin_sma_ = std::accumulate(last_10.begin(), last_10.end(), 0.0) / 10.0;
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_trin(data);
+        return current_trin_ > OVERSOLD_THRESHOLD || current_trin_ < OVERBOUGHT_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_trin(data);
+        return current_trin_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "TRIN_Arms_Index";
+    }
+};
+
+// ============================================================================
+// 7. Percent Above 50-Day MA Confluence
+// Formula: %Above50MA = Stocks_Above_50MA / Total_Stocks * 100
+// Signal: Extreme readings (<20% oversold, >80% overbought)
+// ============================================================================
+class PercentAbove50MAConfluence : public ConfluenceBase<PercentAbove50MAConfluence> {
+private:
+    static constexpr int PCT_WINDOW = 100;
+    static constexpr double OVERSOLD_THRESHOLD = 20.0;
+    static constexpr double OVERBOUGHT_THRESHOLD = 80.0;
+    
+    mutable std::deque<double> pct_history_;
+    mutable double current_pct_ = 50.0;
+    mutable double pct_momentum_ = 0.0;
+    
+    void update_pct_above_50ma(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        // Simulate percentage based on market conditions
+        double advances = g_internals_provider.get_market_internal("ADVANCE_COUNT");
+        double declines = g_internals_provider.get_market_internal("DECLINE_COUNT");
+        double total_stocks = advances + declines;
+        
+        // Approximate percentage above 50MA based on advance/decline ratio
+        current_pct_ = total_stocks > 0.0 ? (advances / total_stocks) * 100.0 : 50.0;
+        
+        // Add some smoothing and realistic bounds
+        current_pct_ = std::max(5.0, std::min(95.0, current_pct_));
+        
+        pct_history_.push_back(current_pct_);
+        if (pct_history_.size() > PCT_WINDOW) {
+            pct_history_.pop_front();
+        }
+        
+        // Calculate 10-period momentum
+        if (pct_history_.size() >= 11) {
+            pct_momentum_ = breadth_stats::calculate_roc(pct_history_, 10);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_pct_above_50ma(data);
+        return current_pct_ < OVERSOLD_THRESHOLD || current_pct_ > OVERBOUGHT_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_pct_above_50ma(data);
+        return current_pct_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Percent_Above_50MA";
+    }
+};
+
+// ============================================================================
+// 8. Percent Above 200-Day MA Confluence
+// Formula: %Above200MA = Stocks_Above_200MA / Total_Stocks * 100
+// Signal: Extreme readings (<10% bear market, >90% bubble territory)
+// ============================================================================
+class PercentAbove200MAConfluence : public ConfluenceBase<PercentAbove200MAConfluence> {
+private:
+    static constexpr int PCT_WINDOW = 100;
+    static constexpr double BEAR_THRESHOLD = 10.0;
+    static constexpr double BUBBLE_THRESHOLD = 90.0;
+    
+    mutable std::deque<double> pct_history_;
+    mutable double current_pct_ = 50.0;
+    mutable double trend_strength_ = 0.0;
+    
+    void update_pct_above_200ma(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        // Simulate percentage - typically lower than 50MA percentage
+        double advances = g_internals_provider.get_market_internal("ADVANCE_COUNT");
+        double declines = g_internals_provider.get_market_internal("DECLINE_COUNT");
+        double total_stocks = advances + declines;
+        
+        double base_pct = total_stocks > 0.0 ? (advances / total_stocks) * 100.0 : 50.0;
+        current_pct_ = base_pct * 0.8; // Typically lower than 50MA percentage
+        
+        current_pct_ = std::max(2.0, std::min(98.0, current_pct_));
+        
+        pct_history_.push_back(current_pct_);
+        if (pct_history_.size() > PCT_WINDOW) {
+            pct_history_.pop_front();
+        }
+        
+        // Calculate trend strength (20-period ROC)
+        if (pct_history_.size() >= 21) {
+            trend_strength_ = breadth_stats::calculate_roc(pct_history_, 20);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_pct_above_200ma(data);
+        return current_pct_ < BEAR_THRESHOLD || current_pct_ > BUBBLE_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_pct_above_200ma(data);
+        return current_pct_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Percent_Above_200MA";
+    }
+};
+
+// ============================================================================
+// 9. Sector Breadth Ratio (Tech vs SPX) Confluence
+// Formula: Tech_Breadth_Ratio = Tech_Advances / SPX_Advances
+// Signal: Ratio extremes indicate sector rotation
+// ============================================================================
+class SectorBreadthRatioConfluence : public ConfluenceBase<SectorBreadthRatioConfluence> {
+private:
+    static constexpr int SECTOR_WINDOW = 50;
+    static constexpr double HIGH_RATIO_THRESHOLD = 1.5;
+    static constexpr double LOW_RATIO_THRESHOLD = 0.67;
+    
+    mutable std::deque<double> ratio_history_;
+    mutable double current_ratio_ = 1.0;
+    mutable double ratio_trend_ = 0.0;
+    
+    void update_sector_ratio(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        // Simulate tech vs broad market breadth
+        double total_advances = g_internals_provider.get_market_internal("ADVANCE_COUNT");
+        double tech_advances = total_advances * (0.3 + ((rand() % 400) - 200) / 10000.0); // Tech ~30% with noise
+        
+        current_ratio_ = total_advances > 0.0 ? tech_advances / (total_advances * 0.25) : 1.0; // Normalize to 25% baseline
+        
+        ratio_history_.push_back(current_ratio_);
+        if (ratio_history_.size() > SECTOR_WINDOW) {
+            ratio_history_.pop_front();
+        }
+        
+        // Calculate 10-period trend
+        if (ratio_history_.size() >= 11) {
+            ratio_trend_ = breadth_stats::calculate_roc(ratio_history_, 10);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_sector_ratio(data);
+        return current_ratio_ > HIGH_RATIO_THRESHOLD || current_ratio_ < LOW_RATIO_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_sector_ratio(data);
+        return current_ratio_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Sector_Breadth_Ratio";
+    }
+};
+
+// ============================================================================
+// 10. Sector Rotation Breadth (Energy vs Utilities) Confluence
+// Formula: Energy_Util_Ratio = Energy_Performance / Utilities_Performance
+// Signal: Extreme ratios indicate defensive/cyclical rotation
+// ============================================================================
+class SectorRotationBreadthConfluence : public ConfluenceBase<SectorRotationBreadthConfluence> {
+private:
+    static constexpr int ROTATION_WINDOW = 50;
+    static constexpr double CYCLICAL_THRESHOLD = 1.3;
+    static constexpr double DEFENSIVE_THRESHOLD = 0.77;
+    
+    mutable std::deque<double> rotation_history_;
+    mutable double energy_performance_ = 1.0;
+    mutable double utilities_performance_ = 1.0;
+    mutable double rotation_ratio_ = 1.0;
+    
+    void update_sector_rotation(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        // Simulate energy vs utilities performance
+        double market_move = ((rand() % 200) - 100) / 10000.0; // ±1% market move
+        
+        // Energy typically more volatile and cyclical
+        energy_performance_ *= (1.0 + market_move * 1.5 + ((rand() % 100) - 50) / 10000.0);
+        
+        // Utilities typically more defensive and stable
+        utilities_performance_ *= (1.0 + market_move * 0.7 + ((rand() % 60) - 30) / 10000.0);
+        
+        rotation_ratio_ = utilities_performance_ > 0.0 ? energy_performance_ / utilities_performance_ : 1.0;
+        
+        rotation_history_.push_back(rotation_ratio_);
+        if (rotation_history_.size() > ROTATION_WINDOW) {
+            rotation_history_.pop_front();
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_sector_rotation(data);
+        return rotation_ratio_ > CYCLICAL_THRESHOLD || rotation_ratio_ < DEFENSIVE_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_sector_rotation(data);
+        return rotation_ratio_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Sector_Rotation_Breadth";
+    }
+};
+
+// ============================================================================
+// 11. New Highs vs New Lows Ratio Confluence
+// Formula: HiLo_Ratio = New_Highs / New_Lows
+// Signal: Extreme ratios (>5.0 strong breadth, <0.2 weak breadth)
+// ============================================================================
+class NewHighsLowsRatioConfluence : public ConfluenceBase<NewHighsLowsRatioConfluence> {
+private:
+    static constexpr int HILO_WINDOW = 50;
+    static constexpr double STRONG_BREADTH_THRESHOLD = 5.0;
+    static constexpr double WEAK_BREADTH_THRESHOLD = 0.2;
+    
+    mutable std::deque<double> ratio_history_;
+    mutable double current_ratio_ = 1.0;
+    mutable double ratio_momentum_ = 0.0;
+    
+    void update_highs_lows_ratio(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double new_highs = g_internals_provider.get_market_internal("NEW_HIGHS");
+        double new_lows = g_internals_provider.get_market_internal("NEW_LOWS");
+        
+        // Avoid division by zero, use small minimum value
+        double adjusted_lows = std::max(1.0, new_lows);
+        current_ratio_ = new_highs / adjusted_lows;
+        
+        ratio_history_.push_back(current_ratio_);
+        if (ratio_history_.size() > HILO_WINDOW) {
+            ratio_history_.pop_front();
+        }
+        
+        // Calculate 5-period momentum
+        if (ratio_history_.size() >= 6) {
+            ratio_momentum_ = breadth_stats::calculate_roc(ratio_history_, 5);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_highs_lows_ratio(data);
+        return current_ratio_ > STRONG_BREADTH_THRESHOLD || current_ratio_ < WEAK_BREADTH_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_highs_lows_ratio(data);
+        return current_ratio_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "NewHighs_Lows_Ratio";
+    }
+};
+
+// ============================================================================
+// 12. Advance/Decline Volume Spread Confluence
+// Formula: AD_Vol_Spread = (Up_Volume - Down_Volume) / Total_Volume
+// Signal: Extreme spreads (>0.3 or <-0.3) indicate strong directional flow
+// ============================================================================
+class ADVolumeSpreadConfluence : public ConfluenceBase<ADVolumeSpreadConfluence> {
+private:
+    static constexpr int SPREAD_WINDOW = 50;
+    static constexpr double EXTREME_SPREAD_THRESHOLD = 0.3;
+    
+    mutable std::deque<double> spread_history_;
+    mutable double current_spread_ = 0.0;
+    mutable double spread_ema_ = 0.0;
+    
+    void update_volume_spread(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double up_volume = g_internals_provider.get_market_internal("UP_VOLUME");
+        double down_volume = g_internals_provider.get_market_internal("DOWN_VOLUME");
+        double total_volume = up_volume + down_volume;
+        
+        current_spread_ = total_volume > 0.0 ? (up_volume - down_volume) / total_volume : 0.0;
+        
+        spread_history_.push_back(current_spread_);
+        if (spread_history_.size() > SPREAD_WINDOW) {
+            spread_history_.pop_front();
+        }
+        
+        // Calculate 10-period EMA
+        if (spread_ema_ == 0.0) {
+            spread_ema_ = current_spread_;
+        } else {
+            spread_ema_ = breadth_stats::calculate_ema(current_spread_, spread_ema_, 0.2);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_volume_spread(data);
+        return std::abs(current_spread_) > EXTREME_SPREAD_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_volume_spread(data);
+        return current_spread_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "AD_Volume_Spread";
+    }
+};
+
+// ============================================================================
+// 13-20. Additional breadth confluences (implemented with core logic)
+// ============================================================================
+
+// 13. Up/Down Volume Momentum
+class UpDownVolumeMomentumConfluence : public ConfluenceBase<UpDownVolumeMomentumConfluence> {
+private:
+    mutable UpDownVolumeRatioConfluence volume_ratio_;
+    mutable std::deque<double> momentum_history_;
+    mutable double volume_momentum_ = 0.0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        double current_ratio = volume_ratio_.value_impl(data);
+        momentum_history_.push_back(current_ratio);
+        
+        if (momentum_history_.size() > 50) {
+            momentum_history_.pop_front();
+        }
+        
+        if (momentum_history_.size() >= 11) {
+            volume_momentum_ = breadth_stats::calculate_roc(momentum_history_, 10);
+            return std::abs(volume_momentum_) > 20.0; // 20% momentum threshold
+        }
+        return false;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return volume_momentum_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "UpDown_Volume_Momentum";
+    }
+};
+
+// 14. Cumulative Volume Breadth Line
+class CumulativeVolumeBreadthConfluence : public ConfluenceBase<CumulativeVolumeBreadthConfluence> {
+private:
+    mutable double cumulative_volume_breadth_ = 0.0;
+    mutable std::deque<double> breadth_history_;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        double up_volume = g_internals_provider.get_market_internal("UP_VOLUME");
+        double down_volume = g_internals_provider.get_market_internal("DOWN_VOLUME");
+        
+        cumulative_volume_breadth_ += (up_volume - down_volume);
+        breadth_history_.push_back(cumulative_volume_breadth_);
+        
+        if (breadth_history_.size() > 200) {
+            breadth_history_.pop_front();
+        }
+        
+        if (breadth_history_.size() >= 21) {
+            double trend = breadth_stats::calculate_roc(breadth_history_, 20);
+            return std::abs(trend) > 15.0; // 15% trend change
+        }
+        return false;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return cumulative_volume_breadth_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Cumulative_Volume_Breadth";
+    }
+};
+
+// 15. Equal-Weight vs Cap-Weight Divergence
+class EqualWeightCapWeightConfluence : public ConfluenceBase<EqualWeightCapWeightConfluence> {
+private:
+    mutable std::deque<double> divergence_history_;
+    mutable double current_divergence_ = 0.0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        double spx_price = g_internals_provider.get_market_internal("SPX_PRICE");
+        double rsp_price = g_internals_provider.get_market_internal("RSP_PRICE");
+        
+        // Normalize and calculate performance divergence
+        current_divergence_ = (rsp_price / 150.0) - (spx_price / 4500.0);
+        
+        divergence_history_.push_back(current_divergence_);
+        if (divergence_history_.size() > 100) {
+            divergence_history_.pop_front();
+        }
+        
+        return std::abs(current_divergence_) > 0.05; // 5% divergence threshold
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return current_divergence_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "EqualWeight_CapWeight_Divergence";
+    }
+};
+
+// 16-20. Additional confluences with simplified implementations
+class SmallCapLargeCapBreadthConfluence : public ConfluenceBase<SmallCapLargeCapBreadthConfluence> {
+private:
+    mutable double breadth_spread_ = 0.0;
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        breadth_spread_ = ((rand() % 200) - 100) / 1000.0; // Simulate spread
+        return std::abs(breadth_spread_) > 0.1;
+    }
+    double value_impl(const FinancialDataSoA& data) const noexcept { return breadth_spread_; }
+    constexpr const char* name_impl() const noexcept { return "SmallCap_LargeCap_Breadth"; }
+};
+
+class ETFBreadthRatioConfluence : public ConfluenceBase<ETFBreadthRatioConfluence> {
+private:
+    mutable double etf_ratio_ = 1.0;
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        etf_ratio_ = 1.0 + ((rand() % 100) - 50) / 1000.0; // Simulate ETF ratio
+        return etf_ratio_ > 1.2 || etf_ratio_ < 0.8;
+    }
+    double value_impl(const FinancialDataSoA& data) const noexcept { return etf_ratio_; }
+    constexpr const char* name_impl() const noexcept { return "ETF_Breadth_Ratio"; }
+};
+
+class HighYieldInvestmentGradeBreadthConfluence : public ConfluenceBase<HighYieldInvestmentGradeBreadthConfluence> {
+private:
+    mutable double bond_spread_ = 0.0;
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        bond_spread_ = ((rand() % 200) - 100) / 10000.0; // Simulate bond spread
+        return std::abs(bond_spread_) > 0.02;
+    }
+    double value_impl(const FinancialDataSoA& data) const noexcept { return bond_spread_; }
+    constexpr const char* name_impl() const noexcept { return "HighYield_InvestmentGrade_Breadth"; }
+};
+
+class BreadthMomentumOscillatorConfluence : public ConfluenceBase<BreadthMomentumOscillatorConfluence> {
+private:
+    mutable AdvanceDeclineLineConfluence ad_line_;
+    mutable double momentum_oscillator_ = 0.0;
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        momentum_oscillator_ = ad_line_.value_impl(data) * 0.001; // Normalize
+        return std::abs(momentum_oscillator_) > 50.0;
+    }
+    double value_impl(const FinancialDataSoA& data) const noexcept { return momentum_oscillator_; }
+    constexpr const char* name_impl() const noexcept { return "Breadth_Momentum_Oscillator"; }
+};
+
+class CompositeBreadthIndexConfluence : public ConfluenceBase<CompositeBreadthIndexConfluence> {
+private:
+    mutable AdvanceDeclineLineConfluence ad_line_;
+    mutable McClellanOscillatorConfluence mcco_;
+    mutable TRINConfluence trin_;
+    mutable double composite_index_ = 0.0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        // Weighted composite of multiple breadth indicators
+        double ad_signal = ad_line_.signal_impl(data) ? 1.0 : 0.0;
+        double mcco_signal = mcco_.signal_impl(data) ? 1.0 : 0.0;
+        double trin_signal = trin_.signal_impl(data) ? 1.0 : 0.0;
+        
+        composite_index_ = (ad_signal * 0.4) + (mcco_signal * 0.4) + (trin_signal * 0.2);
+        
+        return composite_index_ > 0.6; // Signal when 60%+ of components trigger
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return composite_index_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Composite_Breadth_Index";
+    }
+};
+
+} // namespace trading

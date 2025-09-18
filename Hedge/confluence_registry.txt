@@ -1,0 +1,507 @@
+// === Phase 7: Confluence Registry - Unified Management of All 100 Confluences ===
+#pragma once
+
+#include "financial_data.hpp"
+#include "momentum_confluences.hpp"
+#include "momentum_confluences2.hpp"
+#include "correlation_confluences.hpp"
+#include "volatility_confluences.hpp"
+#include "breadth_confluences.hpp"
+#include "statistical_confluences.hpp"
+#include <array>
+#include <vector>
+#include <string>
+#include <bitset>
+#include <memory>
+#include <unordered_map>
+#include <chrono>
+
+namespace trading {
+
+// Forward declarations
+struct ConfluenceResult;
+
+// Confluence execution result
+struct ConfluenceEvaluation {
+    uint32_t confluence_id;
+    uint32_t ticker_id;
+    std::string name;
+    double value;
+    bool signal;
+    uint64_t timestamp_ns;
+    uint64_t evaluation_time_ns;
+    
+    ConfluenceEvaluation() = default;
+    ConfluenceEvaluation(uint32_t cid, uint32_t tid, const std::string& n, 
+                        double v, bool s, uint64_t ts, uint64_t eval_time)
+        : confluence_id(cid), ticker_id(tid), name(n), value(v), signal(s)
+        , timestamp_ns(ts), evaluation_time_ns(eval_time) {}
+};
+
+// Configuration for which confluences to run on which tickers
+struct ConfluenceConfig {
+    std::bitset<100> active_confluences;  // 100 confluences total
+    std::vector<uint32_t> assigned_tickers;
+    bool enable_all = false;
+    
+    ConfluenceConfig() {
+        if (enable_all) {
+            active_confluences.set(); // Enable all confluences
+        }
+    }
+    
+    void enable_confluence(uint32_t confluence_id) {
+        if (confluence_id < 100) {
+            active_confluences.set(confluence_id);
+        }
+    }
+    
+    void disable_confluence(uint32_t confluence_id) {
+        if (confluence_id < 100) {
+            active_confluences.reset(confluence_id);
+        }
+    }
+    
+    bool is_enabled(uint32_t confluence_id) const {
+        return confluence_id < 100 && active_confluences.test(confluence_id);
+    }
+    
+    size_t enabled_count() const {
+        return active_confluences.count();
+    }
+};
+
+// Confluence instance holder using type erasure for unified interface
+class ConfluenceInstance {
+private:
+    struct ConfluenceInterface {
+        virtual ~ConfluenceInterface() = default;
+        virtual bool evaluate_signal(const FinancialDataSoA& data) const = 0;
+        virtual double evaluate_value(const FinancialDataSoA& data) const = 0;
+        virtual std::string get_name() const = 0;
+        virtual std::unique_ptr<ConfluenceInterface> clone() const = 0;
+    };
+    
+    template<typename T>
+    struct ConfluenceWrapper : ConfluenceInterface {
+        T instance;
+        
+        explicit ConfluenceWrapper(T&& t) : instance(std::move(t)) {}
+        
+        bool evaluate_signal(const FinancialDataSoA& data) const override {
+            return instance.signal(data);
+        }
+        
+        double evaluate_value(const FinancialDataSoA& data) const override {
+            return instance.value(data);
+        }
+        
+        std::string get_name() const override {
+            return instance.name();
+        }
+        
+        std::unique_ptr<ConfluenceInterface> clone() const override {
+            return std::make_unique<ConfluenceWrapper<T>>(T(instance));
+        }
+    };
+    
+    std::unique_ptr<ConfluenceInterface> impl_;
+    
+public:
+    template<typename T>
+    explicit ConfluenceInstance(T&& confluence) 
+        : impl_(std::make_unique<ConfluenceWrapper<T>>(std::forward<T>(confluence))) {}
+    
+    ConfluenceInstance(const ConfluenceInstance& other) 
+        : impl_(other.impl_ ? other.impl_->clone() : nullptr) {}
+    
+    ConfluenceInstance& operator=(const ConfluenceInstance& other) {
+        if (this != &other) {
+            impl_ = other.impl_ ? other.impl_->clone() : nullptr;
+        }
+        return *this;
+    }
+    
+    ConfluenceInstance(ConfluenceInstance&&) = default;
+    ConfluenceInstance& operator=(ConfluenceInstance&&) = default;
+    
+    bool evaluate_signal(const FinancialDataSoA& data) const {
+        return impl_ ? impl_->evaluate_signal(data) : false;
+    }
+    
+    double evaluate_value(const FinancialDataSoA& data) const {
+        return impl_ ? impl_->evaluate_value(data) : 0.0;
+    }
+    
+    std::string get_name() const {
+        return impl_ ? impl_->get_name() : "Unknown";
+    }
+};
+
+// Main registry for all 100 confluences
+class ConfluenceRegistry {
+private:
+    static constexpr size_t TOTAL_CONFLUENCES = 100;
+    static constexpr size_t MAX_TICKERS = 1000;
+    
+    // Global confluence templates (one per type)
+    std::array<ConfluenceInstance, TOTAL_CONFLUENCES> confluence_templates_;
+    std::array<std::string, TOTAL_CONFLUENCES> confluence_names_;
+    
+    // Per-ticker confluence configurations
+    std::array<ConfluenceConfig, MAX_TICKERS> ticker_configs_;
+    std::array<bool, MAX_TICKERS> ticker_active_;
+    
+    // Performance tracking
+    std::atomic<uint64_t> total_evaluations_{0};
+    std::atomic<uint64_t> total_signals_fired_{0};
+    std::atomic<uint64_t> total_evaluation_time_ns_{0};
+    std::atomic<uint64_t> max_evaluation_time_ns_{0};
+    
+    bool initialized_ = false;
+    
+public:
+    ConfluenceRegistry() {
+        ticker_active_.fill(false);
+        initialize_confluences();
+    }
+    
+    // Initialize all confluence types
+    void initialize_confluences() {
+        if (initialized_) return;
+        
+        size_t idx = 0;
+        
+        // Momentum confluences (20) - indices 0-19
+        register_confluence(idx++, EMACrossoverConfluence{});
+        register_confluence(idx++, RSIDivergenceConfluence{});
+        register_confluence(idx++, MACDConfluence{});
+        register_confluence(idx++, BollingerBandsConfluence{});
+        register_confluence(idx++, MomentumSlopeConfluence{});
+        register_confluence(idx++, StochasticConfluence{});
+        register_confluence(idx++, WilliamsRConfluence{});
+        register_confluence(idx++, ROCConfluence{});
+        register_confluence(idx++, CCIConfluence{});
+        register_confluence(idx++, ADXConfluence{});
+        register_confluence(idx++, TEMAConfluence{});
+        register_confluence(idx++, HullMAConfluence{});
+        register_confluence(idx++, KAMAConfluence{});
+        register_confluence(idx++, VWAPOBVConfluence{});
+        register_confluence(idx++, PriceVolumeCorrelationConfluence{});
+        register_confluence(idx++, AccelerationOscillatorConfluence{});
+        register_confluence(idx++, MomentumPersistenceConfluence{});
+        register_confluence(idx++, ParabolicSARConfluence{});
+        register_confluence(idx++, MultiTimeframeMomentumConfluence{});
+        register_confluence(idx++, AdvancedMomentumDivergenceConfluence{});
+        
+        // Correlation confluences (20) - indices 20-39
+        register_confluence(idx++, ESNQSpreadConfluence{});
+        register_confluence(idx++, ESVIXInverseConfluence{});
+        register_confluence(idx++, NQRTYSpreadConfluence{});
+        register_confluence(idx++, EquityBondYieldConfluence{});
+        register_confluence(idx++, GoldUSDConfluence{});
+        register_confluence(idx++, OilUSDInverseConfluence{});
+        register_confluence(idx++, CopperChinaConfluence{});
+        register_confluence(idx++, ESBreadthDivergenceConfluence{});
+        register_confluence(idx++, QQQXLKConfluence{});
+        register_confluence(idx++, SPYHYGRiskConfluence{});
+        register_confluence(idx++, ESDXYInverseConfluence{});
+        register_confluence(idx++, CLNGSpreadConfluence{});
+        register_confluence(idx++, GCSICorrelationConfluence{});
+        register_confluence(idx++, ESZNYieldSpreadConfluence{});
+        register_confluence(idx++, TechUtilitiesRatioConfluence{});
+        register_confluence(idx++, SmallLargeCapConfluence{});
+        register_confluence(idx++, EmergingUSEquitiesConfluence{});
+        register_confluence(idx++, EurostoxxSPConfluence{});
+        register_confluence(idx++, ESAdvanceDeclineConfluence{});
+        register_confluence(idx++, CrossAssetPCAConfluence{});
+        
+        // Volatility confluences (20) - indices 40-59
+        register_confluence(idx++, ATRPercentileConfluence{});
+        register_confluence(idx++, RealizedVolatilityConfluence{});
+        register_confluence(idx++, HVIVSpreadConfluence{});
+        register_confluence(idx++, VolatilityClusteringConfluence{});
+        register_confluence(idx++, BollingerWidthConfluence{});
+        register_confluence(idx++, KeltnerSqueezeConfluence{});
+        register_confluence(idx++, HVRatioConfluence{});
+        register_confluence(idx++, VolumeVolatilityConfluence{});
+        register_confluence(idx++, IntradayVolRatioConfluence{});
+        register_confluence(idx++, CrossAssetVolSpreadConfluence{});
+        register_confluence(idx++, VolOfVolConfluence{});
+        register_confluence(idx++, GARCHForecastConfluence{});
+        register_confluence(idx++, ATRTrailingStopConfluence{});
+        register_confluence(idx++, RealizedRangeVolConfluence{});
+        register_confluence(idx++, SkewVolatilityConfluence{});
+        register_confluence(idx++, KurtosisVolatilityConfluence{});
+        register_confluence(idx++, VolCorrelationConfluence{});
+        register_confluence(idx++, CrossSectorVolDivergenceConfluence{});
+        register_confluence(idx++, OvernightIntradayVolConfluence{});
+        register_confluence(idx++, VolatilityPersistenceConfluence{});
+        
+        // Breadth confluences (20) - indices 60-79
+        register_confluence(idx++, AdvanceDeclineLineConfluence{});
+        register_confluence(idx++, UpDownVolumeRatioConfluence{});
+        register_confluence(idx++, NYSETickIndexConfluence{});
+        register_confluence(idx++, McClellanOscillatorConfluence{});
+        register_confluence(idx++, McClellanSummationIndexConfluence{});
+        register_confluence(idx++, TRINConfluence{});
+        register_confluence(idx++, PercentAbove50MAConfluence{});
+        register_confluence(idx++, PercentAbove200MAConfluence{});
+        register_confluence(idx++, SectorBreadthRatioConfluence{});
+        register_confluence(idx++, SectorRotationBreadthConfluence{});
+        register_confluence(idx++, NewHighsLowsRatioConfluence{});
+        register_confluence(idx++, ADVolumeSpreadConfluence{});
+        register_confluence(idx++, UpDownVolumeMomentumConfluence{});
+        register_confluence(idx++, CumulativeVolumeBreadthConfluence{});
+        register_confluence(idx++, EqualWeightCapWeightConfluence{});
+        register_confluence(idx++, SmallCapLargeCapBreadthConfluence{});
+        register_confluence(idx++, ETFBreadthRatioConfluence{});
+        register_confluence(idx++, HighYieldInvestmentGradeBreadthConfluence{});
+        register_confluence(idx++, BreadthMomentumOscillatorConfluence{});
+        register_confluence(idx++, CompositeBreadthIndexConfluence{});
+        
+        // Statistical/ML confluences (20) - indices 80-99
+        register_confluence(idx++, ZScoreReturnsConfluence{});
+        register_confluence(idx++, RollingSharpeRatioConfluence{});
+        register_confluence(idx++, RollingSortinoRatioConfluence{});
+        register_confluence(idx++, KalmanFilterTrendConfluence{});
+        register_confluence(idx++, PCAFirstComponentConfluence{});
+        register_confluence(idx++, CrossSectionalZScoreConfluence{});
+        register_confluence(idx++, CointegrationTestConfluence{});
+        register_confluence(idx++, RollingRegressionBetaConfluence{});
+        register_confluence(idx++, RSquaredGoodnessOfFitConfluence{});
+        register_confluence(idx++, RollingEntropyConfluence{});
+        register_confluence(idx++, RollingHurstExponentConfluence{});
+        register_confluence(idx++, ClusteringRegimeFlagConfluence{});
+        register_confluence(idx++, MahalanobisDistanceConfluence{});
+        register_confluence(idx++, SkewAdjustedZScoreConfluence{});
+        register_confluence(idx++, KurtosisAdjustedVolatilityConfluence{});
+        register_confluence(idx++, HMMRegimeProbabilityConfluence{});
+        register_confluence(idx++, RollingAutocorrelationConfluence{});
+        register_confluence(idx++, FractalDimensionConfluence{});
+        register_confluence(idx++, BayesianChangePointConfluence{});
+        register_confluence(idx++, CompositeMLEnsembleConfluence{});
+        
+        initialized_ = true;
+        
+        std::cout << "Confluence Registry initialized with " << idx << " confluences\n";
+    }
+    
+    // Configure ticker with specific confluences
+    void configure_ticker(uint32_t ticker_id, const ConfluenceConfig& config) {
+        if (ticker_id >= MAX_TICKERS) return;
+        
+        ticker_configs_[ticker_id] = config;
+        ticker_active_[ticker_id] = true;
+    }
+    
+    // Enable all confluences for a ticker
+    void enable_all_confluences_for_ticker(uint32_t ticker_id) {
+        if (ticker_id >= MAX_TICKERS) return;
+        
+        ConfluenceConfig config;
+        config.enable_all = true;
+        config.active_confluences.set(); // Enable all 100 confluences
+        configure_ticker(ticker_id, config);
+    }
+    
+    // Evaluate all active confluences for a ticker
+    std::vector<ConfluenceEvaluation> evaluate_ticker(uint32_t ticker_id, 
+                                                     const FinancialDataSoA& data) {
+        std::vector<ConfluenceEvaluation> results;
+        
+        if (ticker_id >= MAX_TICKERS || !ticker_active_[ticker_id] || data.empty()) {
+            return results;
+        }
+        
+        const auto& config = ticker_configs_[ticker_id];
+        results.reserve(config.enabled_count());
+        
+        auto start_time = std::chrono::steady_clock::now();
+        uint64_t timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        
+        // Evaluate each enabled confluence
+        for (size_t confluence_id = 0; confluence_id < TOTAL_CONFLUENCES; ++confluence_id) {
+            if (!config.is_enabled(confluence_id)) continue;
+            
+            auto eval_start = std::chrono::steady_clock::now();
+            
+            bool signal = confluence_templates_[confluence_id].evaluate_signal(data);
+            double value = confluence_templates_[confluence_id].evaluate_value(data);
+            
+            auto eval_end = std::chrono::steady_clock::now();
+            uint64_t eval_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                eval_end - eval_start).count();
+            
+            results.emplace_back(confluence_id, ticker_id, confluence_names_[confluence_id],
+                               value, signal, timestamp, eval_time);
+            
+            if (signal) {
+                total_signals_fired_.fetch_add(1);
+            }
+        }
+        
+        auto end_time = std::chrono::steady_clock::now();
+        uint64_t total_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            end_time - start_time).count();
+        
+        // Update statistics
+        total_evaluations_.fetch_add(results.size());
+        total_evaluation_time_ns_.fetch_add(total_time);
+        
+        uint64_t current_max = max_evaluation_time_ns_.load();
+        while (total_time > current_max && 
+               !max_evaluation_time_ns_.compare_exchange_weak(current_max, total_time)) {
+            // Retry
+        }
+        
+        return results;
+    }
+    
+    // Batch evaluate multiple tickers (for NUMA optimization)
+    std::vector<std::vector<ConfluenceEvaluation>> evaluate_ticker_batch(
+        const std::vector<uint32_t>& ticker_ids,
+        const std::vector<std::reference_wrapper<const FinancialDataSoA>>& data_refs) {
+        
+        std::vector<std::vector<ConfluenceEvaluation>> batch_results;
+        batch_results.reserve(ticker_ids.size());
+        
+        for (size_t i = 0; i < ticker_ids.size() && i < data_refs.size(); ++i) {
+            batch_results.push_back(evaluate_ticker(ticker_ids[i], data_refs[i].get()));
+        }
+        
+        return batch_results;
+    }
+    
+    // Get confluence information
+    std::string get_confluence_name(uint32_t confluence_id) const {
+        return confluence_id < TOTAL_CONFLUENCES ? confluence_names_[confluence_id] : "Unknown";
+    }
+    
+    std::vector<std::string> get_all_confluence_names() const {
+        std::vector<std::string> names;
+        names.reserve(TOTAL_CONFLUENCES);
+        
+        for (size_t i = 0; i < TOTAL_CONFLUENCES; ++i) {
+            names.push_back(confluence_names_[i]);
+        }
+        
+        return names;
+    }
+    
+    // Performance statistics
+    void print_performance_statistics() const {
+        uint64_t total_evals = total_evaluations_.load();
+        uint64_t total_signals = total_signals_fired_.load();
+        uint64_t total_time_ns = total_evaluation_time_ns_.load();
+        uint64_t max_time_ns = max_evaluation_time_ns_.load();
+        
+        std::cout << "\n=== Confluence Registry Performance ===\n";
+        std::cout << "Total evaluations: " << total_evals << "\n";
+        std::cout << "Total signals fired: " << total_signals << "\n";
+        std::cout << "Signal rate: " << std::fixed << std::setprecision(2) 
+                 << (total_evals > 0 ? static_cast<double>(total_signals) / total_evals * 100.0 : 0.0) << "%\n";
+        
+        if (total_evals > 0) {
+            double avg_time_us = static_cast<double>(total_time_ns) / total_evals / 1000.0;
+            double max_time_us = static_cast<double>(max_time_ns) / 1000.0;
+            double throughput = static_cast<double>(total_evals) * 1e9 / total_time_ns;
+            
+            std::cout << "Average evaluation time: " << std::fixed << std::setprecision(2) 
+                     << avg_time_us << " μs\n";
+            std::cout << "Maximum evaluation time: " << std::fixed << std::setprecision(2) 
+                     << max_time_us << " μs\n";
+            std::cout << "Evaluation throughput: " << std::fixed << std::setprecision(0) 
+                     << throughput << " evals/second\n";
+        }
+        
+        // Active ticker count
+        size_t active_tickers = 0;
+        for (size_t i = 0; i < MAX_TICKERS; ++i) {
+            if (ticker_active_[i]) active_tickers++;
+        }
+        std::cout << "Active tickers: " << active_tickers << "\n";
+    }
+    
+    // Get ticker configuration
+    const ConfluenceConfig& get_ticker_config(uint32_t ticker_id) const {
+        static ConfluenceConfig empty_config;
+        return ticker_id < MAX_TICKERS ? ticker_configs_[ticker_id] : empty_config;
+    }
+    
+    bool is_ticker_active(uint32_t ticker_id) const {
+        return ticker_id < MAX_TICKERS && ticker_active_[ticker_id];
+    }
+    
+    size_t get_total_confluences() const {
+        return TOTAL_CONFLUENCES;
+    }
+
+private:
+    template<typename T>
+    void register_confluence(size_t index, T&& confluence) {
+        if (index >= TOTAL_CONFLUENCES) return;
+        
+        confluence_templates_[index] = ConfluenceInstance(std::forward<T>(confluence));
+        confluence_names_[index] = confluence_templates_[index].get_name();
+    }
+};
+
+// Helper for creating default configurations
+namespace confluence_presets {
+
+// All momentum confluences only
+inline ConfluenceConfig momentum_only() {
+    ConfluenceConfig config;
+    for (int i = 0; i < 20; ++i) {
+        config.enable_confluence(i);
+    }
+    return config;
+}
+
+// All volatility confluences only
+inline ConfluenceConfig volatility_only() {
+    ConfluenceConfig config;
+    for (int i = 40; i < 60; ++i) {
+        config.enable_confluence(i);
+    }
+    return config;
+}
+
+// Core set of most reliable confluences
+inline ConfluenceConfig core_set() {
+    ConfluenceConfig config;
+    
+    // Select proven momentum indicators
+    config.enable_confluence(0);  // EMA Crossover
+    config.enable_confluence(1);  // RSI Divergence
+    config.enable_confluence(2);  // MACD
+    config.enable_confluence(3);  // Bollinger Bands
+    
+    // Select key volatility indicators
+    config.enable_confluence(40); // ATR Percentile
+    config.enable_confluence(41); // Realized Volatility
+    
+    // Select essential breadth indicators
+    config.enable_confluence(60); // Advance/Decline Line
+    config.enable_confluence(65); // TRIN
+    
+    // Select statistical confluences
+    config.enable_confluence(80); // Z-Score
+    config.enable_confluence(81); // Sharpe Ratio
+    
+    return config;
+}
+
+// All 100 confluences enabled
+inline ConfluenceConfig everything() {
+    ConfluenceConfig config;
+    config.enable_all = true;
+    config.active_confluences.set();
+    return config;
+}
+
+} // namespace confluence_presets
+
+} // namespace trading

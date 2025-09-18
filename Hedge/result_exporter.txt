@@ -1,0 +1,608 @@
+// === Phase 4: Result Exporter - ML Pipeline Integration ===
+#pragma once
+
+#include "financial_data.hpp"
+#include <string>
+#include <vector>
+#include <fstream>
+#include <sstream>
+#include <memory>
+#include <mutex>
+#include <atomic>
+#include <chrono>
+#include <iomanip>
+#include <thread>
+#include <queue>
+#include <unordered_map>
+
+// For Parquet support (optional - requires Apache Arrow)
+#ifdef ENABLE_PARQUET
+#include <arrow/api.h>
+#include <arrow/io/api.h>
+#include <parquet/arrow/writer.h>
+#endif
+
+namespace trading {
+
+// Forward declarations
+struct ConfluenceResult;
+class SymbolMapper;
+
+// Export data structures
+struct MLFeatureVector {
+    std::string symbol;
+    uint32_t ticker_id;
+    uint64_t timestamp_ns;
+    double price;
+    double volume;
+    double open;
+    double high;
+    double low;
+    
+    // Confluence values (20 momentum confluences)
+    std::vector<double> confluence_values;
+    std::vector<bool> confluence_signals;
+    std::vector<std::string> confluence_names;
+    
+    // Derived features
+    double price_change_1min = 0.0;
+    double price_change_5min = 0.0;
+    double volume_ratio = 1.0;
+    double volatility = 0.0;
+    
+    MLFeatureVector() {
+        confluence_values.reserve(20);
+        confluence_signals.reserve(20);
+        confluence_names.reserve(20);
+    }
+};
+
+// CSV Export Manager
+class CSVExporter {
+private:
+    std::string base_path_;
+    std::string current_filename_;
+    std::unique_ptr<std::ofstream> current_file_;
+    mutable std::mutex file_mutex_;
+    
+    // File rotation settings
+    size_t max_rows_per_file_;
+    size_t current_row_count_;
+    std::chrono::hours rotation_interval_;
+    std::chrono::system_clock::time_point last_rotation_;
+    
+    // Buffer for batched writes
+    std::queue<MLFeatureVector> write_buffer_;
+    mutable std::mutex buffer_mutex_;
+    std::atomic<bool> flush_pending_{false};
+    
+public:
+    explicit CSVExporter(const std::string& base_path, 
+                        size_t max_rows = 100000,
+                        std::chrono::hours rotation_hours = std::chrono::hours(1))
+        : base_path_(base_path)
+        , max_rows_per_file_(max_rows)
+        , current_row_count_(0)
+        , rotation_interval_(rotation_hours)
+        , last_rotation_(std::chrono::system_clock::now()) {
+        
+        create_new_file();
+    }
+    
+    ~CSVExporter() {
+        flush_buffer();
+        close_current_file();
+    }
+    
+    // Add feature vector to export queue
+    void add_feature_vector(const MLFeatureVector& features) {
+        {
+            std::lock_guard<std::mutex> lock(buffer_mutex_);
+            write_buffer_.push(features);
+        }
+        
+        // Trigger flush if buffer is getting large
+        if (write_buffer_.size() > 1000) {
+            flush_pending_.store(true);
+        }
+    }
+    
+    // Flush buffer to file
+    void flush_buffer() {
+        std::queue<MLFeatureVector> temp_buffer;
+        
+        {
+            std::lock_guard<std::mutex> lock(buffer_mutex_);
+            temp_buffer.swap(write_buffer_);
+        }
+        
+        if (temp_buffer.empty()) return;
+        
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        
+        // Check if we need to rotate file
+        check_file_rotation();
+        
+        if (!current_file_ || !current_file_->is_open()) {
+            create_new_file();
+        }
+        
+        // Write buffered data
+        while (!temp_buffer.empty()) {
+            write_feature_vector_to_file(temp_buffer.front());
+            temp_buffer.pop();
+            current_row_count_++;
+        }
+        
+        current_file_->flush();
+        flush_pending_.store(false);
+    }
+    
+    // Force file rotation
+    void rotate_file() {
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        close_current_file();
+        create_new_file();
+    }
+    
+    // Get current filename
+    std::string get_current_filename() const {
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        return current_filename_;
+    }
+    
+    // Get statistics
+    size_t get_rows_written() const {
+        return current_row_count_;
+    }
+    
+    bool is_flush_pending() const {
+        return flush_pending_.load();
+    }
+
+private:
+    void create_new_file() {
+        // Generate filename with timestamp
+        auto now = std::chrono::system_clock::now();
+        auto time_t = std::chrono::system_clock::to_time_t(now);
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch()) % 1000;
+        
+        std::stringstream ss;
+        ss << base_path_ << "/confluence_features_"
+           << std::put_time(std::gmtime(&time_t), "%Y%m%d_%H%M%S")
+           << "_" << std::setfill('0') << std::setw(3) << ms.count()
+           << ".csv";
+        
+        current_filename_ = ss.str();
+        current_file_ = std::make_unique<std::ofstream>(current_filename_);
+        current_row_count_ = 0;
+        last_rotation_ = now;
+        
+        if (!current_file_->is_open()) {
+            throw std::runtime_error("Failed to create CSV file: " + current_filename_);
+        }
+        
+        // Write header
+        write_csv_header();
+    }
+    
+    void close_current_file() {
+        if (current_file_ && current_file_->is_open()) {
+            current_file_->close();
+        }
+        current_file_.reset();
+    }
+    
+    void check_file_rotation() {
+        auto now = std::chrono::system_clock::now();
+        bool time_rotation = (now - last_rotation_) >= rotation_interval_;
+        bool size_rotation = current_row_count_ >= max_rows_per_file_;
+        
+        if (time_rotation || size_rotation) {
+            close_current_file();
+            create_new_file();
+        }
+    }
+    
+    void write_csv_header() {
+        if (!current_file_) return;
+        
+        *current_file_ << "timestamp_ns,symbol,ticker_id,price,volume,open,high,low,"
+                      << "price_change_1min,price_change_5min,volume_ratio,volatility";
+        
+        // Add confluence columns
+        for (int i = 0; i < 20; ++i) {
+            *current_file_ << ",confluence_" << i << "_value,confluence_" << i << "_signal";
+        }
+        
+        *current_file_ << ",confluence_names\n";
+    }
+    
+    void write_feature_vector_to_file(const MLFeatureVector& features) {
+        if (!current_file_) return;
+        
+        // Basic fields
+        *current_file_ << features.timestamp_ns << ","
+                      << features.symbol << ","
+                      << features.ticker_id << ","
+                      << std::fixed << std::setprecision(6)
+                      << features.price << ","
+                      << features.volume << ","
+                      << features.open << ","
+                      << features.high << ","
+                      << features.low << ","
+                      << features.price_change_1min << ","
+                      << features.price_change_5min << ","
+                      << features.volume_ratio << ","
+                      << features.volatility;
+        
+        // Confluence values and signals
+        for (size_t i = 0; i < features.confluence_values.size() && i < 20; ++i) {
+            *current_file_ << "," << features.confluence_values[i]
+                          << "," << (features.confluence_signals[i] ? 1 : 0);
+        }
+        
+        // Pad with zeros if we have fewer than 20 confluences
+        for (size_t i = features.confluence_values.size(); i < 20; ++i) {
+            *current_file_ << ",0.0,0";
+        }
+        
+        // Confluence names (as a single string)
+        *current_file_ << ",\"";
+        for (size_t i = 0; i < features.confluence_names.size(); ++i) {
+            if (i > 0) *current_file_ << ";";
+            *current_file_ << features.confluence_names[i];
+        }
+        *current_file_ << "\"\n";
+    }
+};
+
+#ifdef ENABLE_PARQUET
+// Parquet Export Manager (requires Apache Arrow)
+class ParquetExporter {
+private:
+    std::string base_path_;
+    std::vector<MLFeatureVector> batch_buffer_;
+    mutable std::mutex buffer_mutex_;
+    size_t batch_size_;
+    
+public:
+    explicit ParquetExporter(const std::string& base_path, size_t batch_size = 10000)
+        : base_path_(base_path), batch_size_(batch_size) {
+        batch_buffer_.reserve(batch_size);
+    }
+    
+    void add_feature_vector(const MLFeatureVector& features) {
+        std::lock_guard<std::mutex> lock(buffer_mutex_);
+        batch_buffer_.push_back(features);
+        
+        if (batch_buffer_.size() >= batch_size_) {
+            flush_batch();
+        }
+    }
+    
+    void flush_batch() {
+        if (batch_buffer_.empty()) return;
+        
+        // Create Arrow schema
+        auto schema = create_arrow_schema();
+        
+        // Convert data to Arrow format
+        auto table = create_arrow_table(schema);
+        
+        // Write to Parquet file
+        write_parquet_file(table);
+        
+        batch_buffer_.clear();
+    }
+
+private:
+    std::shared_ptr<arrow::Schema> create_arrow_schema() {
+        std::vector<std::shared_ptr<arrow::Field>> fields;
+        
+        fields.push_back(arrow::field("timestamp_ns", arrow::int64()));
+        fields.push_back(arrow::field("symbol", arrow::utf8()));
+        fields.push_back(arrow::field("ticker_id", arrow::int32()));
+        fields.push_back(arrow::field("price", arrow::float64()));
+        fields.push_back(arrow::field("volume", arrow::int64()));
+        fields.push_back(arrow::field("open", arrow::float64()));
+        fields.push_back(arrow::field("high", arrow::float64()));
+        fields.push_back(arrow::field("low", arrow::float64()));
+        
+        // Add confluence fields
+        for (int i = 0; i < 20; ++i) {
+            fields.push_back(arrow::field("confluence_" + std::to_string(i) + "_value", arrow::float64()));
+            fields.push_back(arrow::field("confluence_" + std::to_string(i) + "_signal", arrow::boolean()));
+        }
+        
+        return arrow::schema(fields);
+    }
+    
+    std::shared_ptr<arrow::Table> create_arrow_table(std::shared_ptr<arrow::Schema> schema) {
+        // Implementation would convert batch_buffer_ to Arrow arrays
+        // This is a simplified placeholder
+        return nullptr;
+    }
+    
+    void write_parquet_file(std::shared_ptr<arrow::Table> table) {
+        // Implementation would write Arrow table to Parquet file
+        // This is a simplified placeholder
+    }
+};
+#endif
+
+// Main Result Exporter
+class ResultExporter {
+private:
+    std::unique_ptr<CSVExporter> csv_exporter_;
+#ifdef ENABLE_PARQUET
+    std::unique_ptr<ParquetExporter> parquet_exporter_;
+#endif
+    
+    // Export settings
+    bool csv_enabled_;
+    bool parquet_enabled_;
+    
+    // Background export thread
+    std::atomic<bool> running_;
+    std::thread export_thread_;
+    
+    // Feature calculation
+    std::unordered_map<uint32_t, std::vector<MLFeatureVector>> price_history_;
+    mutable std::mutex history_mutex_;
+    
+    // Statistics
+    std::atomic<uint64_t> total_vectors_exported_{0};
+    std::atomic<uint64_t> export_errors_{0};
+    
+public:
+    explicit ResultExporter(const std::string& output_path, 
+                           bool enable_csv = true, 
+                           bool enable_parquet = false)
+        : csv_enabled_(enable_csv), parquet_enabled_(enable_parquet), running_(false) {
+        
+        if (csv_enabled_) {
+            csv_exporter_ = std::make_unique<CSVExporter>(output_path);
+        }
+        
+#ifdef ENABLE_PARQUET
+        if (parquet_enabled_) {
+            parquet_exporter_ = std::make_unique<ParquetExporter>(output_path);
+        }
+#endif
+    }
+    
+    ~ResultExporter() {
+        stop();
+    }
+    
+    // Start background export thread
+    void start() {
+        if (running_.exchange(true)) {
+            return; // Already running
+        }
+        
+        export_thread_ = std::thread([this] { export_loop(); });
+    }
+    
+    // Stop background export thread
+    void stop() {
+        if (!running_.exchange(false)) {
+            return; // Already stopped
+        }
+        
+        if (export_thread_.joinable()) {
+            export_thread_.join();
+        }
+        
+        // Final flush
+        if (csv_exporter_) {
+            csv_exporter_->flush_buffer();
+        }
+        
+#ifdef ENABLE_PARQUET
+        if (parquet_exporter_) {
+            parquet_exporter_->flush_batch();
+        }
+#endif
+    }
+    
+    // Export confluence results
+    void export_confluence_results(
+        const std::vector<ConfluenceResult>& results,
+        const EnhancedFinancialDataSoA& market_data,
+        const SymbolMapper& symbol_mapper) {
+        
+        if (results.empty()) return;
+        
+        try {
+            // Group results by ticker
+            std::unordered_map<uint32_t, std::vector<const ConfluenceResult*>> grouped_results;
+            for (const auto& result : results) {
+                grouped_results[result.ticker_id].push_back(&result);
+            }
+            
+            // Create feature vectors for each ticker
+            for (const auto& [ticker_id, ticker_results] : grouped_results) {
+                MLFeatureVector features = create_feature_vector(
+                    ticker_id, ticker_results, market_data, symbol_mapper);
+                
+                export_feature_vector(features);
+            }
+            
+        } catch (const std::exception& e) {
+            export_errors_.fetch_add(1);
+            std::cerr << "Export error: " << e.what() << "\n";
+        }
+    }
+    
+    // Export single feature vector
+    void export_feature_vector(const MLFeatureVector& features) {
+        if (csv_enabled_ && csv_exporter_) {
+            csv_exporter_->add_feature_vector(features);
+        }
+        
+#ifdef ENABLE_PARQUET
+        if (parquet_enabled_ && parquet_exporter_) {
+            parquet_exporter_->add_feature_vector(features);
+        }
+#endif
+        
+        // Update price history for derived features
+        update_price_history(features);
+        
+        total_vectors_exported_.fetch_add(1);
+    }
+    
+    // Force flush of all buffers
+    void flush_all() {
+        if (csv_exporter_) {
+            csv_exporter_->flush_buffer();
+        }
+        
+#ifdef ENABLE_PARQUET
+        if (parquet_exporter_) {
+            parquet_exporter_->flush_batch();
+        }
+#endif
+    }
+    
+    // Get export statistics
+    void print_statistics() const {
+        std::cout << "=== Result Exporter Statistics ===\n";
+        std::cout << "Total vectors exported: " << total_vectors_exported_.load() << "\n";
+        std::cout << "Export errors: " << export_errors_.load() << "\n";
+        std::cout << "CSV enabled: " << (csv_enabled_ ? "Yes" : "No") << "\n";
+        std::cout << "Parquet enabled: " << (parquet_enabled_ ? "Yes" : "No") << "\n";
+        
+        if (csv_exporter_) {
+            std::cout << "Current CSV file: " << csv_exporter_->get_current_filename() << "\n";
+            std::cout << "Rows in current file: " << csv_exporter_->get_rows_written() << "\n";
+            std::cout << "Flush pending: " << (csv_exporter_->is_flush_pending() ? "Yes" : "No") << "\n";
+        }
+    }
+
+private:
+    // Create feature vector from confluence results
+    MLFeatureVector create_feature_vector(
+        uint32_t ticker_id,
+        const std::vector<const ConfluenceResult*>& results,
+        const EnhancialDataSoA& market_data,
+        const SymbolMapper& symbol_mapper) {
+        
+        MLFeatureVector features;
+        features.ticker_id = ticker_id;
+        features.symbol = symbol_mapper.get_symbol(ticker_id);
+        
+        if (!results.empty()) {
+            features.timestamp_ns = results[0]->timestamp_ns;
+        }
+        
+        // Market data
+        features.price = market_data.latest_price();
+        features.volume = static_cast<double>(market_data.latest_volume());
+        features.open = market_data.latest_open();
+        features.high = market_data.latest_high();
+        features.low = market_data.latest_low();
+        
+        // Confluence data
+        for (const auto* result : results) {
+            features.confluence_values.push_back(result->signal_value);
+            features.confluence_signals.push_back(result->is_active);
+            features.confluence_names.push_back(result->name);
+        }
+        
+        // Calculate derived features
+        calculate_derived_features(features, market_data);
+        
+        return features;
+    }
+    
+    // Calculate derived features (price changes, volatility, etc.)
+    void calculate_derived_features(MLFeatureVector& features, const EnhancedFinancialDataSoA& market_data) {
+        if (market_data.size() < 2) return;
+        
+        // Price changes
+        if (market_data.size() >= 60) { // ~1 minute at 1Hz
+            double price_60_ago = market_data.get_price(market_data.size() - 60);
+            if (price_60_ago > 0) {
+                features.price_change_1min = (features.price - price_60_ago) / price_60_ago;
+            }
+        }
+        
+        if (market_data.size() >= 300) { // ~5 minutes at 1Hz
+            double price_300_ago = market_data.get_price(market_data.size() - 300);
+            if (price_300_ago > 0) {
+                features.price_change_5min = (features.price - price_300_ago) / price_300_ago;
+            }
+        }
+        
+        // Volume ratio (current vs average)
+        if (market_data.size() >= 20) {
+            double avg_volume = 0.0;
+            for (size_t i = 0; i < 20; ++i) {
+                avg_volume += static_cast<double>(market_data.get_volume(market_data.size() - 1 - i));
+            }
+            avg_volume /= 20.0;
+            
+            if (avg_volume > 0) {
+                features.volume_ratio = features.volume / avg_volume;
+            }
+        }
+        
+        // Simple volatility (standard deviation of returns)
+        if (market_data.size() >= 21) {
+            std::vector<double> returns;
+            returns.reserve(20);
+            
+            for (size_t i = 1; i < 21; ++i) {
+                double curr_price = market_data.get_price(market_data.size() - i);
+                double prev_price = market_data.get_price(market_data.size() - i - 1);
+                
+                if (prev_price > 0) {
+                    returns.push_back((curr_price - prev_price) / prev_price);
+                }
+            }
+            
+            if (!returns.empty()) {
+                double mean_return = std::accumulate(returns.begin(), returns.end(), 0.0) / returns.size();
+                double variance = 0.0;
+                
+                for (double ret : returns) {
+                    variance += (ret - mean_return) * (ret - mean_return);
+                }
+                
+                variance /= returns.size();
+                features.volatility = std::sqrt(variance);
+            }
+        }
+    }
+    
+    // Update price history for derived features
+    void update_price_history(const MLFeatureVector& features) {
+        std::lock_guard<std::mutex> lock(history_mutex_);
+        
+        auto& history = price_history_[features.ticker_id];
+        history.push_back(features);
+        
+        // Keep only recent history (for memory efficiency)
+        if (history.size() > 1000) {
+            history.erase(history.begin(), history.begin() + 500);
+        }
+    }
+    
+    // Background export loop
+    void export_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            // Periodic flush of buffers
+            if (csv_exporter_ && csv_exporter_->is_flush_pending()) {
+                csv_exporter_->flush_buffer();
+            }
+            
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+};
+
+} // namespace trading

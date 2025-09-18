@@ -1,0 +1,216 @@
+// === Phase 2: Integration Example ===
+#pragma once
+
+#include "financial_data.hpp"
+#include "spsc_queue.hpp" 
+#include "order_handler.hpp"
+#include <thread>
+#include <atomic>
+#include <memory>
+
+namespace trading {
+
+// Example integration showing how the core components work together
+class TradingEngineCore {
+private:
+    // Data management
+    FinancialDataPool<1000> data_pool_;
+    
+    // Message queues for different data flows
+    SPSCQueuePool<TickData, 8192, 1000> tick_queues_;
+    BoundedSPSCQueue<OrderRequest, 4096> order_queue_;
+    BoundedSPSCQueue<OrderResponse, 4096> response_queue_;
+    
+    // Order processing
+    std::unique_ptr<SimpleOrderHandler> order_handler_;
+    
+    // Threading control
+    std::atomic<bool> running_;
+    std::thread data_processor_thread_;
+    std::thread order_processor_thread_;
+    
+public:
+    TradingEngineCore() 
+        : order_handler_(create_order_handler<SimpleOrderHandler>())
+        , running_(false) {
+    }
+    
+    ~TradingEngineCore() {
+        stop();
+    }
+    
+    void start() {
+        if (running_.exchange(true)) {
+            return; // Already running
+        }
+        
+        // Start processing threads
+        data_processor_thread_ = std::thread([this] { data_processing_loop(); });
+        order_processor_thread_ = std::thread([this] { order_processing_loop(); });
+    }
+    
+    void stop() {
+        if (!running_.exchange(false)) {
+            return; // Already stopped
+        }
+        
+        // Join threads
+        if (data_processor_thread_.joinable()) {
+            data_processor_thread_.join();
+        }
+        if (order_processor_thread_.joinable()) {
+            order_processor_thread_.join();
+        }
+    }
+    
+    // Add tick data for processing
+    bool add_tick_data(uint32_t ticker_id, const TickData& tick) {
+        auto& queue = tick_queues_.get_queue(ticker_id);
+        return queue.try_enqueue(tick);
+    }
+    
+    // Submit order for processing
+    bool submit_order(const OrderRequest& order) {
+        return order_queue_.try_enqueue(order);
+    }
+    
+    // Get order response
+    bool get_order_response(OrderResponse& response) {
+        return response_queue_.try_dequeue(response);
+    }
+    
+    // Get latest price for ticker
+    double get_latest_price(uint32_t ticker_id) {
+        if (!data_pool_.has_ticker(ticker_id)) {
+            return 0.0;
+        }
+        return data_pool_.get_ticker_data(ticker_id).latest_price();
+    }
+    
+    // Get statistics
+    void print_statistics() const {
+        std::printf("=== Trading Engine Statistics ===\n");
+        std::printf("Active tickers: %zu\n", data_pool_.active_tickers());
+        std::printf("Active queues: %zu\n", tick_queues_.active_queues());
+        std::printf("Orders processed: %llu\n", order_handler_->orders_processed());
+        std::printf("Order success rate: %.2f%%\n", order_handler_->success_rate() * 100);
+        std::printf("Average order latency: %.2f μs\n", order_handler_->average_latency_us());
+        std::printf("Memory usage: %.2f MB\n", 
+                   (data_pool_.total_memory_usage() + tick_queues_.total_memory_usage()) / 1024.0 / 1024.0);
+    }
+    
+private:
+    // Process incoming tick data
+    void data_processing_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            bool processed_any = false;
+            
+            // Process tick data for all active tickers
+            for (size_t ticker_id = 0; ticker_id < 1000; ++ticker_id) {
+                if (tick_queues_.has_queue(ticker_id)) {
+                    auto& queue = tick_queues_.get_queue(ticker_id);
+                    TickData tick;
+                    
+                    while (queue.try_dequeue(tick)) {
+                        // Add to financial data pool
+                        auto& data = data_pool_.get_ticker_data(ticker_id);
+                        data.add_tick(tick);
+                        
+                        processed_any = true;
+                    }
+                }
+            }
+            
+            // Yield CPU if nothing processed
+            if (!processed_any) {
+                std::this_thread::yield();
+            }
+        }
+    }
+    
+    // Process order requests
+    void order_processing_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            OrderRequest request;
+            
+            if (order_queue_.try_dequeue(request)) {
+                OrderResponse response;
+                order_handler_->process_order(request, response);
+                
+                // Try to enqueue response (non-blocking)
+                if (!response_queue_.try_enqueue(response)) {
+                    // Response queue full - could log this condition
+                }
+            } else {
+                // No orders to process - yield CPU
+                std::this_thread::yield();
+            }
+        }
+    }
+};
+
+} // namespace trading
+
+// Example usage function
+namespace trading::example {
+
+void demonstrate_core_engine() {
+    std::printf("=== Trading Engine Core Demonstration ===\n");
+    
+    // Create and start engine
+    TradingEngineCore engine;
+    engine.start();
+    
+    // Simulate tick data for ticker 42
+    constexpr uint32_t test_ticker = 42;
+    
+    for (int i = 0; i < 100; ++i) {
+        TickData tick(100.0 + i * 0.1, 1000 + i, 
+                     std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::system_clock::now().time_since_epoch()).count(),
+                     test_ticker);
+        
+        if (!engine.add_tick_data(test_ticker, tick)) {
+            std::printf("Failed to add tick %d\n", i);
+        }
+    }
+    
+    // Give time for processing
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    
+    // Submit some test orders
+    for (uint64_t i = 1; i <= 10; ++i) {
+        OrderRequest order(i, test_ticker, 100.0 + i, 100, OrderType::LIMIT, 0);
+        
+        if (!engine.submit_order(order)) {
+            std::printf("Failed to submit order %llu\n", i);
+        }
+    }
+    
+    // Give time for order processing
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    
+    // Check order responses
+    OrderResponse response;
+    int responses_received = 0;
+    
+    while (engine.get_order_response(response) && responses_received < 10) {
+        std::printf("Order %llu: Status=%d, Price=%.2f, Quantity=%llu\n",
+                   response.order_id, static_cast<int>(response.status),
+                   response.executed_price, response.executed_quantity);
+        ++responses_received;
+    }
+    
+    // Print final statistics
+    std::printf("Latest price for ticker %u: %.2f\n", 
+               test_ticker, engine.get_latest_price(test_ticker));
+    
+    engine.print_statistics();
+    
+    // Stop engine
+    engine.stop();
+    
+    std::printf("=== Demonstration Complete ===\n");
+}
+
+} // namespace trading::example

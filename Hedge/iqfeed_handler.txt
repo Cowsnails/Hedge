@@ -1,0 +1,655 @@
+// === Phase 4: IQFeed Handler - Real-time Market Data Integration ===
+#pragma once
+
+#include "financial_data.hpp"
+#include "spsc_queue.hpp"
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <sstream>
+#include <iostream>
+#include <memory>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#endif
+
+namespace trading {
+
+// Enhanced TickData with OHLC support
+struct OHLCTickData {
+    double open;
+    double high;
+    double low;
+    double close;
+    uint64_t volume;
+    uint64_t timestamp_ns;
+    uint32_t ticker_id;
+    std::string symbol;
+    
+    OHLCTickData() = default;
+    OHLCTickData(const std::string& sym, double o, double h, double l, double c, 
+                 uint64_t v, uint64_t ts, uint32_t tid)
+        : open(o), high(h), low(l), close(c), volume(v), 
+          timestamp_ns(ts), ticker_id(tid), symbol(sym) {}
+    
+    // Convert to basic TickData for compatibility
+    TickData to_tick_data() const {
+        return TickData(close, volume, timestamp_ns, ticker_id);
+    }
+};
+
+// Enhanced FinancialDataSoA with OHLC support
+class EnhancedFinancialDataSoA : public FinancialDataSoA {
+private:
+    static constexpr size_t OHLC_HISTORY_DEPTH = 200;
+    
+    mutable std::unique_ptr<double[]> opens_;
+    mutable std::unique_ptr<double[]> highs_;
+    mutable std::unique_ptr<double[]> lows_;
+    mutable bool ohlc_initialized_ = false;
+    
+public:
+    explicit EnhancedFinancialDataSoA(uint32_t ticker_id = 0) 
+        : FinancialDataSoA(ticker_id) {
+        
+        // Allocate OHLC arrays
+        opens_ = std::make_unique<double[]>(OHLC_HISTORY_DEPTH);
+        highs_ = std::make_unique<double[]>(OHLC_HISTORY_DEPTH);
+        lows_ = std::make_unique<double[]>(OHLC_HISTORY_DEPTH);
+        
+        // Initialize arrays
+        std::fill_n(opens_.get(), OHLC_HISTORY_DEPTH, 0.0);
+        std::fill_n(highs_.get(), OHLC_HISTORY_DEPTH, 0.0);
+        std::fill_n(lows_.get(), OHLC_HISTORY_DEPTH, 0.0);
+    }
+    
+    // Move constructor
+    EnhancedFinancialDataSoA(EnhancedFinancialDataSoA&& other) noexcept
+        : FinancialDataSoA(std::move(other)),
+          opens_(std::move(other.opens_)),
+          highs_(std::move(other.highs_)),
+          lows_(std::move(other.lows_)),
+          ohlc_initialized_(other.ohlc_initialized_) {
+        other.ohlc_initialized_ = false;
+    }
+    
+    // Add OHLC tick data
+    void add_ohlc_tick(const OHLCTickData& tick) noexcept {
+        // Add basic tick data first
+        add_tick(tick.to_tick_data());
+        
+        if (!ohlc_initialized_) {
+            ohlc_initialized_ = true;
+        }
+        
+        // Get current write position (from parent class)
+        size_t write_index = (size() - 1) % OHLC_HISTORY_DEPTH;
+        
+        // Store OHLC data
+        opens_[write_index] = tick.open;
+        highs_[write_index] = tick.high;
+        lows_[write_index] = tick.low;
+        // Close is already stored as latest_price in parent
+    }
+    
+    // OHLC accessors
+    double get_open(size_t index) const noexcept {
+        if (!ohlc_initialized_ || index >= size()) return latest_price();
+        const size_t actual_index = (capacity() + size() - index - 1) % OHLC_HISTORY_DEPTH;
+        return opens_[actual_index];
+    }
+    
+    double get_high(size_t index) const noexcept {
+        if (!ohlc_initialized_ || index >= size()) return latest_price() * 1.002;
+        const size_t actual_index = (capacity() + size() - index - 1) % OHLC_HISTORY_DEPTH;
+        return highs_[actual_index];
+    }
+    
+    double get_low(size_t index) const noexcept {
+        if (!ohlc_initialized_ || index >= size()) return latest_price() * 0.998;
+        const size_t actual_index = (capacity() + size() - index - 1) % OHLC_HISTORY_DEPTH;
+        return lows_[actual_index];
+    }
+    
+    double latest_open() const noexcept {
+        return get_open(0);
+    }
+    
+    double latest_high() const noexcept {
+        return get_high(0);
+    }
+    
+    double latest_low() const noexcept {
+        return get_low(0);
+    }
+    
+    // Get high/low over period for indicators
+    std::pair<double, double> get_high_low_range(size_t period) const noexcept {
+        if (period == 0 || period > size()) {
+            return {latest_price(), latest_price()};
+        }
+        
+        double max_high = get_high(0);
+        double min_low = get_low(0);
+        
+        for (size_t i = 1; i < period; ++i) {
+            max_high = std::max(max_high, get_high(i));
+            min_low = std::min(min_low, get_low(i));
+        }
+        
+        return {max_high, min_low};
+    }
+};
+
+// Symbol mapping manager
+class SymbolMapper {
+private:
+    std::unordered_map<std::string, uint32_t> symbol_to_id_;
+    std::unordered_map<uint32_t, std::string> id_to_symbol_;
+    mutable std::mutex mapper_mutex_;
+    uint32_t next_id_ = 0;
+    
+public:
+    // Get or create ticker ID for symbol
+    uint32_t get_ticker_id(const std::string& symbol) {
+        std::lock_guard<std::mutex> lock(mapper_mutex_);
+        
+        auto it = symbol_to_id_.find(symbol);
+        if (it != symbol_to_id_.end()) {
+            return it->second;
+        }
+        
+        // Create new mapping
+        uint32_t id = next_id_++;
+        symbol_to_id_[symbol] = id;
+        id_to_symbol_[id] = symbol;
+        
+        return id;
+    }
+    
+    // Get symbol for ticker ID
+    std::string get_symbol(uint32_t ticker_id) const {
+        std::lock_guard<std::mutex> lock(mapper_mutex_);
+        
+        auto it = id_to_symbol_.find(ticker_id);
+        if (it != id_to_symbol_.end()) {
+            return it->second;
+        }
+        
+        return "";
+    }
+    
+    // Get all mappings
+    std::vector<std::pair<std::string, uint32_t>> get_all_mappings() const {
+        std::lock_guard<std::mutex> lock(mapper_mutex_);
+        
+        std::vector<std::pair<std::string, uint32_t>> mappings;
+        mappings.reserve(symbol_to_id_.size());
+        
+        for (const auto& [symbol, id] : symbol_to_id_) {
+            mappings.emplace_back(symbol, id);
+        }
+        
+        return mappings;
+    }
+    
+    size_t size() const {
+        std::lock_guard<std::mutex> lock(mapper_mutex_);
+        return symbol_to_id_.size();
+    }
+};
+
+// IQFeed connection manager
+class IQFeedConnection {
+private:
+    std::string host_;
+    int port_;
+    int socket_;
+    std::atomic<bool> connected_;
+    
+public:
+    IQFeedConnection(const std::string& host = "127.0.0.1", int port = 5009)
+        : host_(host), port_(port), socket_(-1), connected_(false) {
+#ifdef _WIN32
+        WSADATA wsaData;
+        WSAStartup(MAKEWORD(2, 2), &wsaData);
+#endif
+    }
+    
+    ~IQFeedConnection() {
+        disconnect();
+#ifdef _WIN32
+        WSACleanup();
+#endif
+    }
+    
+    bool connect() {
+        socket_ = socket(AF_INET, SOCK_STREAM, 0);
+        if (socket_ < 0) {
+            std::cerr << "Failed to create socket\n";
+            return false;
+        }
+        
+        sockaddr_in server_addr{};
+        server_addr.sin_family = AF_INET;
+        server_addr.sin_port = htons(port_);
+        
+#ifdef _WIN32
+        server_addr.sin_addr.s_addr = inet_addr(host_.c_str());
+#else
+        inet_pton(AF_INET, host_.c_str(), &server_addr.sin_addr);
+#endif
+        
+        if (::connect(socket_, reinterpret_cast<sockaddr*>(&server_addr), sizeof(server_addr)) < 0) {
+            std::cerr << "Failed to connect to IQFeed at " << host_ << ":" << port_ << "\n";
+            std::cerr << "Note: This is a simulation. In production, ensure IQFeed client is running.\n";
+            return false;
+        }
+        
+        connected_ = true;
+        return true;
+    }
+    
+    void disconnect() {
+        if (connected_) {
+            connected_ = false;
+#ifdef _WIN32
+            closesocket(socket_);
+#else
+            close(socket_);
+#endif
+        }
+    }
+    
+    bool is_connected() const {
+        return connected_.load();
+    }
+    
+    // Send command to IQFeed
+    bool send_command(const std::string& command) {
+        if (!connected_) return false;
+        
+        std::string cmd = command + "\r\n";
+        ssize_t sent = send(socket_, cmd.c_str(), cmd.length(), 0);
+        return sent == static_cast<ssize_t>(cmd.length());
+    }
+    
+    // Receive data from IQFeed
+    std::string receive_data() {
+        if (!connected_) return "";
+        
+        char buffer[4096];
+        ssize_t received = recv(socket_, buffer, sizeof(buffer) - 1, 0);
+        
+        if (received > 0) {
+            buffer[received] = '\0';
+            return std::string(buffer);
+        }
+        
+        return "";
+    }
+};
+
+// Main IQFeed handler class
+class IQFeedHandler {
+private:
+    static constexpr size_t MAX_SYMBOLS = 1000;
+    
+    std::unique_ptr<IQFeedConnection> level1_conn_;
+    SymbolMapper symbol_mapper_;
+    
+    // Data queues
+    BoundedSPSCQueue<OHLCTickData, 8192> tick_queue_;
+    
+    // Threading
+    std::atomic<bool> running_;
+    std::thread data_thread_;
+    std::thread processing_thread_;
+    
+    // Watchlist management
+    std::vector<std::string> watchlist_;
+    mutable std::mutex watchlist_mutex_;
+    
+    // Statistics
+    std::atomic<uint64_t> total_ticks_received_{0};
+    std::atomic<uint64_t> total_bytes_received_{0};
+    std::atomic<uint64_t> connection_errors_{0};
+    
+    // Simulation mode (for when IQFeed is not available)
+    bool simulation_mode_ = false;
+    std::unique_ptr<class TickDataGenerator> simulator_;
+    
+public:
+    IQFeedHandler() 
+        : level1_conn_(std::make_unique<IQFeedConnection>())
+        , running_(false) {}
+    
+    ~IQFeedHandler() {
+        stop();
+    }
+    
+    // Initialize and connect to IQFeed
+    bool initialize() {
+        // Try to connect to real IQFeed
+        if (level1_conn_->connect()) {
+            std::cout << "Connected to IQFeed Level 1 data feed\n";
+            simulation_mode_ = false;
+            return true;
+        } else {
+            std::cout << "IQFeed not available, switching to simulation mode\n";
+            simulation_mode_ = true;
+            initialize_simulation();
+            return true;
+        }
+    }
+    
+    // Add symbol to watchlist
+    bool add_symbol(const std::string& symbol) {
+        {
+            std::lock_guard<std::mutex> lock(watchlist_mutex_);
+            if (watchlist_.size() >= MAX_SYMBOLS) {
+                std::cerr << "Maximum symbols limit reached: " << MAX_SYMBOLS << "\n";
+                return false;
+            }
+            
+            // Check if already exists
+            if (std::find(watchlist_.begin(), watchlist_.end(), symbol) != watchlist_.end()) {
+                return true; // Already exists
+            }
+            
+            watchlist_.push_back(symbol);
+        }
+        
+        // Get ticker ID (creates mapping if needed)
+        uint32_t ticker_id = symbol_mapper_.get_ticker_id(symbol);
+        
+        if (!simulation_mode_) {
+            // Send watch command to IQFeed
+            std::string command = "w" + symbol + "\r\n";
+            return level1_conn_->send_command(command);
+        }
+        
+        std::cout << "Added symbol " << symbol << " with ticker ID " << ticker_id << "\n";
+        return true;
+    }
+    
+    // Remove symbol from watchlist
+    bool remove_symbol(const std::string& symbol) {
+        {
+            std::lock_guard<std::mutex> lock(watchlist_mutex_);
+            auto it = std::find(watchlist_.begin(), watchlist_.end(), symbol);
+            if (it != watchlist_.end()) {
+                watchlist_.erase(it);
+            }
+        }
+        
+        if (!simulation_mode_) {
+            // Send unwatch command to IQFeed
+            std::string command = "r" + symbol + "\r\n";
+            return level1_conn_->send_command(command);
+        }
+        
+        return true;
+    }
+    
+    // Start data processing
+    void start() {
+        if (running_.exchange(true)) {
+            return; // Already running
+        }
+        
+        if (!simulation_mode_) {
+            data_thread_ = std::thread([this] { data_reception_loop(); });
+        }
+        processing_thread_ = std::thread([this] { data_processing_loop(); });
+    }
+    
+    // Stop data processing
+    void stop() {
+        if (!running_.exchange(false)) {
+            return; // Already stopped
+        }
+        
+        if (data_thread_.joinable()) {
+            data_thread_.join();
+        }
+        if (processing_thread_.joinable()) {
+            processing_thread_.join();
+        }
+        
+        level1_conn_->disconnect();
+    }
+    
+    // Get next tick data
+    bool get_next_tick(OHLCTickData& tick) {
+        return tick_queue_.try_dequeue(tick);
+    }
+    
+    // Get symbol mapper
+    const SymbolMapper& get_symbol_mapper() const {
+        return symbol_mapper_;
+    }
+    
+    // Get statistics
+    void print_statistics() const {
+        std::cout << "=== IQFeed Handler Statistics ===\n";
+        std::cout << "Mode: " << (simulation_mode_ ? "Simulation" : "Live IQFeed") << "\n";
+        std::cout << "Total ticks received: " << total_ticks_received_.load() << "\n";
+        std::cout << "Total bytes received: " << total_bytes_received_.load() << "\n";
+        std::cout << "Connection errors: " << connection_errors_.load() << "\n";
+        std::cout << "Active symbols: " << symbol_mapper_.size() << "\n";
+        
+        {
+            std::lock_guard<std::mutex> lock(watchlist_mutex_);
+            std::cout << "Watchlist size: " << watchlist_.size() << "\n";
+        }
+    }
+    
+    // Load common futures symbols
+    void load_futures_symbols() {
+        // ES (S&P 500 E-mini futures)
+        add_symbol("@ESZ24");  // December 2024
+        add_symbol("@ESH25");  // March 2025
+        
+        // NQ (NASDAQ E-mini futures)
+        add_symbol("@NQZ24");  // December 2024
+        add_symbol("@NQH25");  // March 2025
+        
+        // YM (Dow E-mini futures)
+        add_symbol("@YMZ24");  // December 2024
+        add_symbol("@YMH25");  // March 2025
+        
+        // RTY (Russell 2000 E-mini futures)
+        add_symbol("@RTYZ24"); // December 2024
+        add_symbol("@RTYH25"); // March 2025
+        
+        // Energy futures
+        add_symbol("@CLZ24");  // Crude Oil December 2024
+        add_symbol("@NGZ24");  // Natural Gas December 2024
+        
+        // Metal futures
+        add_symbol("@GCZ24");  // Gold December 2024
+        add_symbol("@SIZ24");  // Silver December 2024
+        
+        std::cout << "Loaded " << symbol_mapper_.size() << " futures symbols\n";
+    }
+
+private:
+    // Initialize simulation mode
+    void initialize_simulation() {
+        simulator_ = std::make_unique<TickDataGenerator>(0);
+    }
+    
+    // Data reception loop (real IQFeed)
+    void data_reception_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            if (!level1_conn_->is_connected()) {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                connection_errors_.fetch_add(1);
+                continue;
+            }
+            
+            std::string data = level1_conn_->receive_data();
+            if (!data.empty()) {
+                total_bytes_received_.fetch_add(data.length());
+                parse_iqfeed_data(data);
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        }
+    }
+    
+    // Parse IQFeed data format
+    void parse_iqfeed_data(const std::string& data) {
+        std::istringstream iss(data);
+        std::string line;
+        
+        while (std::getline(iss, line)) {
+            if (line.empty()) continue;
+            
+            // Parse IQFeed Level 1 update format
+            // Format: "Q,SYMBOL,BID,ASK,LAST,LAST_SIZE,LAST_TIME,..."
+            if (line[0] == 'Q') {
+                parse_level1_quote(line);
+            }
+        }
+    }
+    
+    // Parse Level 1 quote
+    void parse_level1_quote(const std::string& line) {
+        std::vector<std::string> fields;
+        std::stringstream ss(line);
+        std::string field;
+        
+        while (std::getline(ss, field, ',')) {
+            fields.push_back(field);
+        }
+        
+        if (fields.size() < 7) return;
+        
+        try {
+            std::string symbol = fields[1];
+            double bid = std::stod(fields[2]);
+            double ask = std::stod(fields[3]);
+            double last = std::stod(fields[4]);
+            uint64_t volume = std::stoull(fields[5]);
+            
+            // Get ticker ID
+            uint32_t ticker_id = symbol_mapper_.get_ticker_id(symbol);
+            
+            // Create OHLC tick (using last price for all OHLC in Level 1)
+            auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            
+            OHLCTickData tick(symbol, last, last, last, last, volume, timestamp, ticker_id);
+            
+            // Enqueue tick
+            if (!tick_queue_.try_enqueue(tick)) {
+                // Queue full - could log this
+            } else {
+                total_ticks_received_.fetch_add(1);
+            }
+            
+        } catch (const std::exception& e) {
+            std::cerr << "Error parsing quote: " << e.what() << "\n";
+        }
+    }
+    
+    // Data processing loop (simulation + real data processing)
+    void data_processing_loop() {
+        while (running_.load(std::memory_order_relaxed)) {
+            bool processed_any = false;
+            
+            if (simulation_mode_) {
+                // Generate simulated ticks for all symbols
+                std::vector<std::string> current_watchlist;
+                {
+                    std::lock_guard<std::mutex> lock(watchlist_mutex_);
+                    current_watchlist = watchlist_;
+                }
+                
+                for (const auto& symbol : current_watchlist) {
+                    uint32_t ticker_id = symbol_mapper_.get_ticker_id(symbol);
+                    
+                    // Generate realistic OHLC data
+                    auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    
+                    // Simple simulation: price walks around base value
+                    static std::unordered_map<std::string, double> base_prices;
+                    if (base_prices.find(symbol) == base_prices.end()) {
+                        base_prices[symbol] = 100.0 + (ticker_id % 50) * 10.0;
+                    }
+                    
+                    double& base_price = base_prices[symbol];
+                    double noise = ((rand() % 200) - 100) / 10000.0; // ±1% noise
+                    base_price *= (1.0 + noise);
+                    
+                    // Create OHLC around base price
+                    double spread = base_price * 0.001; // 0.1% spread
+                    double open = base_price - spread/2;
+                    double high = base_price + spread;
+                    double low = base_price - spread;
+                    double close = base_price;
+                    uint64_t volume = 1000 + (rand() % 5000);
+                    
+                    OHLCTickData tick(symbol, open, high, low, close, volume, timestamp, ticker_id);
+                    
+                    if (tick_queue_.try_enqueue(tick)) {
+                        total_ticks_received_.fetch_add(1);
+                        processed_any = true;
+                    }
+                }
+            }
+            
+            if (!processed_any) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(simulation_mode_ ? 100 : 1));
+            }
+        }
+    }
+};
+
+// Simple tick data generator for simulation
+class TickDataGenerator {
+private:
+    uint32_t ticker_id_;
+    double base_price_;
+    
+public:
+    explicit TickDataGenerator(uint32_t ticker_id, double base_price = 100.0)
+        : ticker_id_(ticker_id), base_price_(base_price) {}
+    
+    OHLCTickData generate_ohlc_tick(const std::string& symbol) {
+        auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        
+        // Random walk
+        double change = ((rand() % 200) - 100) / 10000.0; // ±1%
+        base_price_ *= (1.0 + change);
+        
+        // Create realistic OHLC
+        double spread = base_price_ * 0.001;
+        double open = base_price_ - spread/2;
+        double high = base_price_ + spread;
+        double low = base_price_ - spread;
+        double close = base_price_;
+        uint64_t volume = 1000 + (rand() % 5000);
+        
+        return OHLCTickData(symbol, open, high, low, close, volume, timestamp, ticker_id_);
+    }
+};
+
+} // namespace trading

@@ -1,0 +1,556 @@
+// ============================================================================
+// 14. Realized Range Volatility Confluence
+// Formula: RangeVol = (High - Low)² over rolling window
+// Signal: Current range vol above 80th percentile of history
+// ============================================================================
+class RealizedRangeVolConfluence : public ConfluenceBase<RealizedRangeVolConfluence> {
+private:
+    static constexpr int RANGE_WINDOW = 50;
+    static constexpr int HISTORY_WINDOW = 200;
+    static constexpr double HIGH_PERCENTILE = 80.0;
+    
+    mutable std::deque<double> range_vol_values_;
+    mutable std::deque<double> range_vol_history_;
+    mutable double current_range_vol_ = 0.0;
+    mutable double range_vol_percentile_ = 50.0;
+    
+    void update_range_vol(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        // Simulate high/low from current price ±1%
+        double high = current_price * 1.01;
+        double low = current_price * 0.99;
+        
+        // Calculate (High - Low)²
+        double range_squared = (high - low) * (high - low);
+        range_vol_values_.push_back(range_squared);
+        
+        if (range_vol_values_.size() > RANGE_WINDOW) {
+            range_vol_values_.pop_front();
+        }
+        
+        if (range_vol_values_.size() >= 10) {
+            // Average range volatility over window
+            current_range_vol_ = std::accumulate(range_vol_values_.begin(), 
+                                               range_vol_values_.end(), 0.0) / range_vol_values_.size();
+            
+            range_vol_history_.push_back(current_range_vol_);
+            if (range_vol_history_.size() > HISTORY_WINDOW) {
+                range_vol_history_.pop_front();
+            }
+            
+            // Calculate percentile rank
+            if (range_vol_history_.size() >= 20) {
+                range_vol_percentile_ = vol_stats::calculate_percentile(range_vol_history_, current_range_vol_);
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_range_vol(data);
+        return range_vol_percentile_ > HIGH_PERCENTILE;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_range_vol(data);
+        return range_vol_percentile_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Realized_Range_Vol";
+    }
+};
+
+// ============================================================================
+// 15. Skew Volatility Confluence (Enhanced from SkewDetectionConfluence)
+// Formula: Skew = E[(X-μ)³]/σ³, where negative skew indicates downside bias
+// Signal: Significant negative skew beyond threshold
+// ============================================================================
+class SkewVolatilityConfluence : public ConfluenceBase<SkewVolatilityConfluence> {
+private:
+    static constexpr int SKEW_WINDOW = 100;
+    static constexpr double NEGATIVE_SKEW_THRESHOLD = -0.5;
+    static constexpr double POSITIVE_SKEW_THRESHOLD = 0.5;
+    
+    mutable std::deque<double> returns_;
+    mutable double current_skew_ = 0.0;
+    mutable double downside_magnitude_ = 0.0;
+    mutable double upside_magnitude_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_skew_analysis(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double log_return = std::log(current_price / prev_price_);
+            returns_.push_back(log_return);
+            
+            if (returns_.size() > SKEW_WINDOW) {
+                returns_.pop_front();
+            }
+            
+            if (returns_.size() >= 20) {
+                current_skew_ = vol_stats::calculate_skewness(returns_);
+                
+                // Calculate average magnitude of up vs down moves
+                double sum_downside = 0.0, sum_upside = 0.0;
+                int down_count = 0, up_count = 0;
+                
+                for (const double& ret : returns_) {
+                    if (ret < 0.0) {
+                        sum_downside += std::abs(ret);
+                        down_count++;
+                    } else if (ret > 0.0) {
+                        sum_upside += ret;
+                        up_count++;
+                    }
+                }
+                
+                downside_magnitude_ = down_count > 0 ? sum_downside / down_count : 0.0;
+                upside_magnitude_ = up_count > 0 ? sum_upside / up_count : 0.0;
+            }
+        }
+        
+        prev_price_ = current_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_skew_analysis(data);
+        return (current_skew_ < NEGATIVE_SKEW_THRESHOLD) || 
+               (current_skew_ > POSITIVE_SKEW_THRESHOLD) ||
+               (downside_magnitude_ > upside_magnitude_ * 1.5);
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_skew_analysis(data);
+        return current_skew_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Skew_Volatility";
+    }
+};
+
+// ============================================================================
+// 16. Kurtosis Volatility Confluence (Enhanced)
+// Formula: Kurtosis = E[(X-μ)⁴]/σ⁴, detects fat-tail regimes
+// Signal: Kurtosis > 3.5 indicates increased tail risk
+// ============================================================================
+class KurtosisVolatilityConfluence : public ConfluenceBase<KurtosisVolatilityConfluence> {
+private:
+    static constexpr int KURTOSIS_WINDOW = 200;
+    static constexpr double FAT_TAIL_THRESHOLD = 3.5;
+    static constexpr double EXTREME_TAIL_THRESHOLD = 5.0;
+    
+    mutable std::deque<double> returns_;
+    mutable double current_kurtosis_ = 3.0;
+    mutable double tail_risk_score_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_kurtosis_analysis(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double log_return = std::log(current_price / prev_price_);
+            returns_.push_back(log_return);
+            
+            if (returns_.size() > KURTOSIS_WINDOW) {
+                returns_.pop_front();
+            }
+            
+            if (returns_.size() >= 30) {
+                current_kurtosis_ = vol_stats::calculate_kurtosis(returns_);
+                
+                // Calculate tail risk score (excess kurtosis above normal)
+                tail_risk_score_ = std::max(0.0, current_kurtosis_ - 3.0);
+            }
+        }
+        
+        prev_price_ = current_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_kurtosis_analysis(data);
+        return current_kurtosis_ > FAT_TAIL_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_kurtosis_analysis(data);
+        return current_kurtosis_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Kurtosis_Volatility";
+    }
+};
+
+// ============================================================================
+// 17. Vol Correlation Confluence
+// Formula: Corr(Vol_A, Vol_B) using rolling windows
+// Signal: High correlation (>0.7) or negative correlation (<-0.7)
+// ============================================================================
+class VolCorrelationConfluence : public ConfluenceBase<VolCorrelationConfluence> {
+private:
+    static constexpr int CORR_WINDOW = 50;
+    static constexpr double HIGH_CORR_THRESHOLD = 0.7;
+    static constexpr double LOW_CORR_THRESHOLD = -0.7;
+    
+    mutable std::deque<double> primary_vol_;
+    mutable std::deque<double> secondary_vol_;
+    mutable std::deque<double> primary_returns_;
+    mutable std::deque<double> secondary_returns_;
+    mutable double correlation_ = 0.0;
+    mutable double prev_primary_price_ = 0.0;
+    mutable double prev_secondary_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    // Stub for secondary asset volatility
+    double get_secondary_vol(const std::string& symbol) const noexcept {
+        // Simulate correlated secondary asset (e.g., NQ for ES)
+        return g_iv_provider.get_implied_vol(symbol, 0.0) + 
+               ((rand() % 100) - 50) / 10000.0; // Add noise
+    }
+    
+    void update_vol_correlation(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double primary_price = data.latest_price();
+        double secondary_price = primary_price * (1.0 + ((rand() % 200) - 100) / 10000.0); // Simulate secondary
+        
+        if (!initialized_) {
+            prev_primary_price_ = primary_price;
+            prev_secondary_price_ = secondary_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_primary_price_ > 0.0 && prev_secondary_price_ > 0.0) {
+            double primary_return = std::log(primary_price / prev_primary_price_);
+            double secondary_return = std::log(secondary_price / prev_secondary_price_);
+            
+            primary_returns_.push_back(primary_return);
+            secondary_returns_.push_back(secondary_return);
+            
+            if (primary_returns_.size() > 20) {
+                primary_returns_.pop_front();
+                secondary_returns_.pop_front();
+            }
+            
+            // Calculate realized volatilities
+            if (primary_returns_.size() >= 10) {
+                double primary_vol = vol_stats::calculate_realized_vol(primary_returns_);
+                double secondary_vol = vol_stats::calculate_realized_vol(secondary_returns_);
+                
+                primary_vol_.push_back(primary_vol);
+                secondary_vol_.push_back(secondary_vol);
+                
+                if (primary_vol_.size() > CORR_WINDOW) {
+                    primary_vol_.pop_front();
+                    secondary_vol_.pop_front();
+                }
+                
+                // Calculate correlation between volatilities
+                if (primary_vol_.size() >= 20) {
+                    double mean_primary = std::accumulate(primary_vol_.begin(), primary_vol_.end(), 0.0) / primary_vol_.size();
+                    double mean_secondary = std::accumulate(secondary_vol_.begin(), secondary_vol_.end(), 0.0) / secondary_vol_.size();
+                    
+                    double numerator = 0.0, denom_primary = 0.0, denom_secondary = 0.0;
+                    
+                    for (size_t i = 0; i < primary_vol_.size(); ++i) {
+                        double diff_primary = primary_vol_[i] - mean_primary;
+                        double diff_secondary = secondary_vol_[i] - mean_secondary;
+                        
+                        numerator += diff_primary * diff_secondary;
+                        denom_primary += diff_primary * diff_primary;
+                        denom_secondary += diff_secondary * diff_secondary;
+                    }
+                    
+                    double denominator = std::sqrt(denom_primary * denom_secondary);
+                    correlation_ = denominator > 0.0 ? numerator / denominator : 0.0;
+                }
+            }
+        }
+        
+        prev_primary_price_ = primary_price;
+        prev_secondary_price_ = secondary_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_vol_correlation(data);
+        return correlation_ > HIGH_CORR_THRESHOLD || correlation_ < LOW_CORR_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_vol_correlation(data);
+        return correlation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Vol_Correlation";
+    }
+};
+
+// ============================================================================
+// 18. Cross-Sector Vol Divergence Confluence
+// Formula: Tech_Vol / Energy_Vol ratio (XLK vs XLE proxy)
+// Signal: Ratio ≥ 1.5 (Tech stress) or ≤ 0.67 (Energy stress)
+// ============================================================================
+class CrossSectorVolDivergenceConfluence : public ConfluenceBase<CrossSectorVolDivergenceConfluence> {
+private:
+    static constexpr int SECTOR_WINDOW = 30;
+    static constexpr double DIVERGENCE_THRESHOLD = 1.5;
+    
+    mutable std::deque<double> tech_returns_;
+    mutable std::deque<double> energy_returns_;
+    mutable double tech_vol_ = 0.20;
+    mutable double energy_vol_ = 0.20;
+    mutable double vol_ratio_ = 1.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_sector_divergence(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double base_price = data.latest_price();
+        
+        if (!initialized_) {
+            prev_price_ = base_price;
+            initialized_ = true;
+            return;
+        }
+        
+        // Simulate tech and energy sector movements
+        double tech_noise = ((rand() % 200) - 100) / 5000.0; // ±2% noise
+        double energy_noise = ((rand() % 150) - 75) / 7500.0; // ±1% noise (typically less volatile)
+        
+        double tech_price = base_price * (1.0 + tech_noise);
+        double energy_price = prev_price_ * (1.0 + energy_noise);
+        
+        if (prev_price_ > 0.0) {
+            double tech_return = std::log(tech_price / prev_price_);
+            double energy_return = std::log(energy_price / prev_price_);
+            
+            tech_returns_.push_back(tech_return);
+            energy_returns_.push_back(energy_return);
+            
+            if (tech_returns_.size() > SECTOR_WINDOW) {
+                tech_returns_.pop_front();
+                energy_returns_.pop_front();
+            }
+            
+            if (tech_returns_.size() >= 10) {
+                tech_vol_ = vol_stats::calculate_realized_vol(tech_returns_);
+                energy_vol_ = vol_stats::calculate_realized_vol(energy_returns_);
+                
+                vol_ratio_ = energy_vol_ > 0.0 ? tech_vol_ / energy_vol_ : 1.0;
+            }
+        }
+        
+        prev_price_ = base_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_sector_divergence(data);
+        return vol_ratio_ >= DIVERGENCE_THRESHOLD || vol_ratio_ <= (1.0 / DIVERGENCE_THRESHOLD);
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_sector_divergence(data);
+        return vol_ratio_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "CrossSector_Vol_Divergence";
+    }
+};
+
+// ============================================================================
+// 19. Overnight vs Intraday Vol Confluence
+// Formula: Overnight_Vol / Intraday_Vol ratio
+// Signal: Ratio ≥ 2.0 indicates overnight gap risk
+// ============================================================================
+class OvernightIntradayVolConfluence : public ConfluenceBase<OvernightIntradayVolConfluence> {
+private:
+    static constexpr int SESSION_WINDOW = 20;
+    static constexpr double OVERNIGHT_THRESHOLD = 2.0;
+    
+    mutable std::deque<double> overnight_returns_;
+    mutable std::deque<double> intraday_returns_;
+    mutable double overnight_vol_ = 0.15;
+    mutable double intraday_vol_ = 0.20;
+    mutable double overnight_ratio_ = 1.0;
+    mutable double session_open_price_ = 0.0;
+    mutable double prev_close_price_ = 0.0;
+    mutable int tick_counter_ = 0;
+    mutable bool in_session_ = true;
+    mutable bool initialized_ = false;
+    
+    void update_overnight_intraday(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        
+        if (!initialized_) {
+            session_open_price_ = current_price;
+            prev_close_price_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        tick_counter_++;
+        
+        // Simulate session changes every 200 ticks
+        if (tick_counter_ % 200 == 0) {
+            if (in_session_) {
+                // End of trading session - calculate intraday return
+                if (session_open_price_ > 0.0) {
+                    double intraday_return = std::log(current_price / session_open_price_);
+                    intraday_returns_.push_back(intraday_return);
+                    
+                    if (intraday_returns_.size() > SESSION_WINDOW) {
+                        intraday_returns_.pop_front();
+                    }
+                }
+                prev_close_price_ = current_price;
+            } else {
+                // Start of new session - calculate overnight gap
+                if (prev_close_price_ > 0.0) {
+                    double overnight_return = std::log(current_price / prev_close_price_);
+                    overnight_returns_.push_back(overnight_return);
+                    
+                    if (overnight_returns_.size() > SESSION_WINDOW) {
+                        overnight_returns_.pop_front();
+                    }
+                }
+                session_open_price_ = current_price;
+            }
+            
+            in_session_ = !in_session_;
+            
+            // Calculate volatility ratio
+            if (overnight_returns_.size() >= 5 && intraday_returns_.size() >= 5) {
+                overnight_vol_ = vol_stats::calculate_realized_vol(overnight_returns_);
+                intraday_vol_ = vol_stats::calculate_realized_vol(intraday_returns_);
+                
+                overnight_ratio_ = intraday_vol_ > 0.0 ? overnight_vol_ / intraday_vol_ : 1.0;
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_overnight_intraday(data);
+        return overnight_ratio_ >= OVERNIGHT_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_overnight_intraday(data);
+        return overnight_ratio_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Overnight_Intraday_Vol";
+    }
+};
+
+// ============================================================================
+// 20. Volatility Persistence Confluence
+// Formula: Count consecutive bars in high-vol regime (>90th percentile)
+// Signal: Persistence ≥ 5 bars indicates sustained volatility regime
+// ============================================================================
+class VolatilityPersistenceConfluence : public ConfluenceBase<VolatilityPersistenceConfluence> {
+private:
+    static constexpr int PERSISTENCE_WINDOW = 100;
+    static constexpr int PERSISTENCE_THRESHOLD = 5;
+    static constexpr double HIGH_VOL_PERCENTILE = 90.0;
+    
+    mutable std::deque<double> vol_history_;
+    mutable std::deque<double> returns_;
+    mutable int consecutive_high_vol_bars_ = 0;
+    mutable double current_vol_ = 0.20;
+    mutable double vol_percentile_ = 50.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_vol_persistence(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double log_return = std::log(current_price / prev_price_);
+            returns_.push_back(log_return);
+            
+            if (returns_.size() > 20) {
+                returns_.pop_front();
+            }
+            
+            if (returns_.size() >= 10) {
+                // Calculate current bar's realized volatility
+                current_vol_ = vol_stats::calculate_realized_vol(returns_);
+                
+                vol_history_.push_back(current_vol_);
+                if (vol_history_.size() > PERSISTENCE_WINDOW) {
+                    vol_history_.pop_front();
+                }
+                
+                // Calculate percentile of current vol vs history
+                if (vol_history_.size() >= 20) {
+                    vol_percentile_ = vol_stats::calculate_percentile(vol_history_, current_vol_);
+                    
+                    // Update consecutive high-vol bar count
+                    if (vol_percentile_ > HIGH_VOL_PERCENTILE) {
+                        consecutive_high_vol_bars_++;
+                    } else {
+                        consecutive_high_vol_bars_ = 0;
+                    }
+                }
+            }
+        }
+        
+        prev_price_ = current_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_vol_persistence(data);
+        return consecutive_high_vol_bars_ >= PERSISTENCE_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_vol_persistence(data);
+        return static_cast<double>(consecutive_high_vol_bars_);
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Volatility_Persistence";
+    }
+};

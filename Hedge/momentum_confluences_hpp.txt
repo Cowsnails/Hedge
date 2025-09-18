@@ -1,0 +1,819 @@
+// === Phase 3A: Momentum Confluences Implementation ===
+#pragma once
+
+#include "financial_data.hpp"
+#include <immintrin.h>
+#include <algorithm>
+#include <cmath>
+#include <array>
+#include <deque>
+
+namespace trading {
+
+// Forward declaration of ConfluenceEngine CRTP base
+template<typename Derived>
+class ConfluenceBase {
+public:
+    constexpr bool signal(const FinancialDataSoA& data) const noexcept {
+        return static_cast<const Derived*>(this)->signal_impl(data);
+    }
+    
+    constexpr double value(const FinancialDataSoA& data) const noexcept {
+        return static_cast<const Derived*>(this)->value_impl(data);
+    }
+    
+    constexpr const char* name() const noexcept {
+        return static_cast<const Derived*>(this)->name_impl();
+    }
+};
+
+// ============================================================================
+// 1. EMA Crossover Confluence
+// Formula: EMA_today = (Price_today × α) + (EMA_yesterday × (1 - α))
+// where α = 2/(N + 1), Signal: Fast EMA crosses above/below Slow EMA
+// ============================================================================
+class EMACrossoverConfluence : public ConfluenceBase<EMACrossoverConfluence> {
+private:
+    static constexpr int FAST_PERIOD = 12;
+    static constexpr int SLOW_PERIOD = 26;
+    static constexpr double FAST_ALPHA = 2.0 / (FAST_PERIOD + 1);
+    static constexpr double SLOW_ALPHA = 2.0 / (SLOW_PERIOD + 1);
+    
+    mutable double fast_ema_ = 0.0;
+    mutable double slow_ema_ = 0.0;
+    mutable double prev_fast_ema_ = 0.0;
+    mutable double prev_slow_ema_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_emas(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double latest_price = data.latest_price();
+        if (latest_price <= 0.0) return;
+        
+        if (!initialized_) {
+            fast_ema_ = slow_ema_ = latest_price;
+            initialized_ = true;
+        } else {
+            prev_fast_ema_ = fast_ema_;
+            prev_slow_ema_ = slow_ema_;
+            fast_ema_ = FAST_ALPHA * latest_price + (1.0 - FAST_ALPHA) * fast_ema_;
+            slow_ema_ = SLOW_ALPHA * latest_price + (1.0 - SLOW_ALPHA) * slow_ema_;
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_emas(data);
+        if (!initialized_) return false;
+        
+        // Bullish crossover: fast EMA crosses above slow EMA
+        bool current_above = fast_ema_ > slow_ema_;
+        bool prev_below = prev_fast_ema_ <= prev_slow_ema_;
+        
+        return current_above && prev_below;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_emas(data);
+        if (!initialized_) return 0.0;
+        
+        // Return relative difference as percentage
+        return ((fast_ema_ - slow_ema_) / slow_ema_) * 100.0;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "EMA_Crossover_12_26";
+    }
+};
+
+// ============================================================================
+// 2. RSI Divergence Confluence  
+// Formula: RSI = 100 - (100 / (1 + RS)), RS = Average Gain / Average Loss
+// Using Wilder's smoothing: Avg_Gain_t = (Avg_Gain_{t-1} × 13 + Gain_t) / 14
+// ============================================================================
+class RSIDivergenceConfluence : public ConfluenceBase<RSIDivergenceConfluence> {
+private:
+    static constexpr int RSI_PERIOD = 14;
+    static constexpr double RSI_ALPHA = 1.0 / RSI_PERIOD;
+    static constexpr double OVERBOUGHT = 70.0;
+    static constexpr double OVERSOLD = 30.0;
+    
+    mutable double avg_gain_ = 0.0;
+    mutable double avg_loss_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable double current_rsi_ = 50.0;
+    mutable bool initialized_ = false;
+    mutable std::deque<std::pair<double, double>> price_rsi_history_; // (price, rsi)
+    
+    void update_rsi(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double latest_price = data.latest_price();
+        if (latest_price <= 0.0) return;
+        
+        if (!initialized_) {
+            prev_price_ = latest_price;
+            initialized_ = true;
+            return;
+        }
+        
+        double price_change = latest_price - prev_price_;
+        double gain = (price_change > 0) ? price_change : 0.0;
+        double loss = (price_change < 0) ? -price_change : 0.0;
+        
+        // Wilder's smoothing
+        avg_gain_ = (avg_gain_ * (RSI_PERIOD - 1) + gain) / RSI_PERIOD;
+        avg_loss_ = (avg_loss_ * (RSI_PERIOD - 1) + loss) / RSI_PERIOD;
+        
+        if (avg_loss_ > 0.0) {
+            double rs = avg_gain_ / avg_loss_;
+            current_rsi_ = 100.0 - (100.0 / (1.0 + rs));
+        } else {
+            current_rsi_ = 100.0;
+        }
+        
+        // Maintain history for divergence detection
+        price_rsi_history_.emplace_back(latest_price, current_rsi_);
+        if (price_rsi_history_.size() > 25) { // 25 bar lookback
+            price_rsi_history_.pop_front();
+        }
+        
+        prev_price_ = latest_price;
+    }
+    
+    bool has_bullish_divergence() const noexcept {
+        if (price_rsi_history_.size() < 10) return false;
+        
+        // Simple divergence: find lower price low with higher RSI low
+        auto min_price_it = std::min_element(price_rsi_history_.begin(), 
+                                           price_rsi_history_.end(),
+                                           [](const auto& a, const auto& b) {
+                                               return a.first < b.first;
+                                           });
+        
+        auto min_rsi_it = std::min_element(price_rsi_history_.begin(),
+                                         price_rsi_history_.end(),
+                                         [](const auto& a, const auto& b) {
+                                             return a.second < b.second;
+                                         });
+        
+        // Check if recent price made lower low but RSI made higher low
+        bool recent_price_low = (price_rsi_history_.end() - min_price_it) < 5;
+        bool rsi_higher_low = min_rsi_it->second > 25.0 && 
+                             std::distance(price_rsi_history_.begin(), min_rsi_it) < 
+                             std::distance(price_rsi_history_.begin(), min_price_it);
+        
+        return recent_price_low && rsi_higher_low && current_rsi_ < OVERSOLD;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_rsi(data);
+        if (!initialized_) return false;
+        
+        return has_bullish_divergence();
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_rsi(data);
+        return current_rsi_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "RSI_Divergence_14";
+    }
+};
+
+// ============================================================================
+// 3. MACD Confluence
+// Formula: MACD = EMA₁₂(close) - EMA₂₆(close), Signal = EMA₉(MACD)
+// Histogram = MACD - Signal, Signal: MACD crosses above Signal line
+// ============================================================================
+class MACDConfluence : public ConfluenceBase<MACDConfluence> {
+private:
+    static constexpr int FAST_PERIOD = 12;
+    static constexpr int SLOW_PERIOD = 26;
+    static constexpr int SIGNAL_PERIOD = 9;
+    static constexpr double FAST_ALPHA = 2.0 / (FAST_PERIOD + 1);
+    static constexpr double SLOW_ALPHA = 2.0 / (SLOW_PERIOD + 1);
+    static constexpr double SIGNAL_ALPHA = 2.0 / (SIGNAL_PERIOD + 1);
+    
+    mutable double fast_ema_ = 0.0;
+    mutable double slow_ema_ = 0.0;
+    mutable double macd_line_ = 0.0;
+    mutable double signal_line_ = 0.0;
+    mutable double prev_macd_line_ = 0.0;
+    mutable double prev_signal_line_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_macd(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double latest_price = data.latest_price();
+        if (latest_price <= 0.0) return;
+        
+        if (!initialized_) {
+            fast_ema_ = slow_ema_ = latest_price;
+            macd_line_ = signal_line_ = 0.0;
+            initialized_ = true;
+        } else {
+            fast_ema_ = FAST_ALPHA * latest_price + (1.0 - FAST_ALPHA) * fast_ema_;
+            slow_ema_ = SLOW_ALPHA * latest_price + (1.0 - SLOW_ALPHA) * slow_ema_;
+            
+            prev_macd_line_ = macd_line_;
+            prev_signal_line_ = signal_line_;
+            
+            macd_line_ = fast_ema_ - slow_ema_;
+            signal_line_ = SIGNAL_ALPHA * macd_line_ + (1.0 - SIGNAL_ALPHA) * signal_line_;
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_macd(data);
+        if (!initialized_) return false;
+        
+        // Bullish signal: MACD crosses above signal line
+        bool current_above = macd_line_ > signal_line_;
+        bool prev_below = prev_macd_line_ <= prev_signal_line_;
+        
+        return current_above && prev_below;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_macd(data);
+        return macd_line_ - signal_line_; // Histogram value
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "MACD_12_26_9";
+    }
+};
+
+// ============================================================================
+// 4. Bollinger Bands Width and Position Confluence
+// Formula: BB_upper = SMA + (k × σ), BB_lower = SMA - (k × σ)
+// %B = (price - lower) / (upper - lower), BandWidth = (upper - lower) / middle
+// ============================================================================
+class BollingerBandsConfluence : public ConfluenceBase<BollingerBandsConfluence> {
+private:
+    static constexpr int BB_PERIOD = 20;
+    static constexpr double BB_STDDEV = 2.0;
+    static constexpr double SQUEEZE_THRESHOLD = 0.02; // 2% bandwidth threshold
+    
+    mutable std::deque<double> price_window_;
+    mutable double sma_ = 0.0;
+    mutable double upper_band_ = 0.0;
+    mutable double lower_band_ = 0.0;
+    mutable double band_width_ = 0.0;
+    
+    void update_bands(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double latest_price = data.latest_price();
+        if (latest_price <= 0.0) return;
+        
+        price_window_.push_back(latest_price);
+        if (price_window_.size() > BB_PERIOD) {
+            price_window_.pop_front();
+        }
+        
+        if (price_window_.size() < BB_PERIOD) return;
+        
+        // Calculate SMA
+        double sum = 0.0;
+        for (double price : price_window_) {
+            sum += price;
+        }
+        sma_ = sum / BB_PERIOD;
+        
+        // Calculate standard deviation using AVX-512 if available
+        double variance = 0.0;
+        #ifdef __AVX512F__
+        if (BB_PERIOD >= 8) {
+            __m512d sum_vec = _mm512_setzero_pd();
+            __m512d sma_vec = _mm512_set1_pd(sma_);
+            
+            size_t simd_count = (BB_PERIOD / 8) * 8;
+            for (size_t i = 0; i < simd_count; i += 8) {
+                __m512d prices = _mm512_loadu_pd(&price_window_[i]);
+                __m512d diff = _mm512_sub_pd(prices, sma_vec);
+                __m512d squared = _mm512_mul_pd(diff, diff);
+                sum_vec = _mm512_add_pd(sum_vec, squared);
+            }
+            
+            variance = _mm512_reduce_add_pd(sum_vec);
+            
+            // Handle remaining elements
+            for (size_t i = simd_count; i < BB_PERIOD; ++i) {
+                double diff = price_window_[i] - sma_;
+                variance += diff * diff;
+            }
+        } else
+        #endif
+        {
+            for (double price : price_window_) {
+                double diff = price - sma_;
+                variance += diff * diff;
+            }
+        }
+        
+        double stddev = std::sqrt(variance / BB_PERIOD);
+        upper_band_ = sma_ + (BB_STDDEV * stddev);
+        lower_band_ = sma_ - (BB_STDDEV * stddev);
+        band_width_ = (upper_band_ - lower_band_) / sma_;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_bands(data);
+        if (price_window_.size() < BB_PERIOD) return false;
+        
+        double latest_price = data.latest_price();
+        
+        // Signal: Price touches lower band (potential bounce) AND band squeeze
+        bool at_lower_band = latest_price <= (lower_band_ * 1.01);
+        bool band_squeeze = band_width_ < SQUEEZE_THRESHOLD;
+        
+        return at_lower_band && band_squeeze;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_bands(data);
+        if (price_window_.size() < BB_PERIOD) return 0.5;
+        
+        double latest_price = data.latest_price();
+        
+        // Return %B value
+        if (upper_band_ == lower_band_) return 0.5;
+        return (latest_price - lower_band_) / (upper_band_ - lower_band_);
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Bollinger_Bands_20_2";
+    }
+};
+
+// ============================================================================
+// 5. Momentum Slope Confluence
+// Formula: Slope = (MA[current] - MA[n periods ago]) / n
+// Linear regression: Slope = (N × Σ(xy) - Σx × Σy) / (N × Σ(x²) - (Σx)²)
+// ============================================================================
+class MomentumSlopeConfluence : public ConfluenceBase<MomentumSlopeConfluence> {
+private:
+    static constexpr int SLOPE_PERIOD = 14;
+    static constexpr double MIN_SLOPE_THRESHOLD = 0.001; // 0.1% minimum slope
+    
+    mutable std::deque<double> price_window_;
+    mutable double current_slope_ = 0.0;
+    mutable double prev_slope_ = 0.0;
+    
+    void update_slope(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double latest_price = data.latest_price();
+        if (latest_price <= 0.0) return;
+        
+        price_window_.push_back(latest_price);
+        if (price_window_.size() > SLOPE_PERIOD) {
+            price_window_.pop_front();
+        }
+        
+        if (price_window_.size() < SLOPE_PERIOD) return;
+        
+        prev_slope_ = current_slope_;
+        
+        // Linear regression slope calculation
+        double sum_x = 0.0, sum_y = 0.0, sum_xy = 0.0, sum_x2 = 0.0;
+        
+        for (size_t i = 0; i < price_window_.size(); ++i) {
+            double x = static_cast<double>(i);
+            double y = price_window_[i];
+            
+            sum_x += x;
+            sum_y += y;
+            sum_xy += x * y;
+            sum_x2 += x * x;
+        }
+        
+        double n = static_cast<double>(price_window_.size());
+        double denominator = n * sum_x2 - sum_x * sum_x;
+        
+        if (std::abs(denominator) > 1e-10) {
+            current_slope_ = (n * sum_xy - sum_x * sum_y) / denominator;
+            // Normalize by average price for percentage slope
+            current_slope_ /= (sum_y / n);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_slope(data);
+        if (price_window_.size() < SLOPE_PERIOD) return false;
+        
+        // Signal: Positive slope acceleration (slope increasing and above threshold)
+        bool positive_slope = current_slope_ > MIN_SLOPE_THRESHOLD;
+        bool accelerating = current_slope_ > prev_slope_;
+        
+        return positive_slope && accelerating;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_slope(data);
+        return current_slope_ * 100.0; // Return as percentage
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Momentum_Slope_14";
+    }
+};
+
+// ============================================================================
+// 6. Stochastic Oscillator Confluence
+// Formula: %K = [(Close - LowestLow[n]) / (HighestHigh[n] - LowestLow[n])] × 100
+// %D = SMA[%K, m periods], Signal: %K crosses %D in extreme zones
+// ============================================================================
+class StochasticConfluence : public ConfluenceBase<StochasticConfluence> {
+private:
+    static constexpr int K_PERIOD = 14;
+    static constexpr int D_PERIOD = 3;
+    static constexpr double OVERSOLD = 20.0;
+    static constexpr double OVERBOUGHT = 80.0;
+    
+    mutable std::deque<double> high_window_;
+    mutable std::deque<double> low_window_;
+    mutable std::deque<double> close_window_;
+    mutable std::deque<double> k_values_;
+    mutable double current_k_ = 50.0;
+    mutable double current_d_ = 50.0;
+    mutable double prev_k_ = 50.0;
+    mutable double prev_d_ = 50.0;
+    
+    void update_stochastic(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        // For simplicity, use close price as high/low approximation
+        // In production, you'd access actual high/low from FinancialDataSoA
+        double latest_price = data.latest_price();
+        if (latest_price <= 0.0) return;
+        
+        high_window_.push_back(latest_price * 1.001); // Approximate high
+        low_window_.push_back(latest_price * 0.999);  // Approximate low
+        close_window_.push_back(latest_price);
+        
+        if (high_window_.size() > K_PERIOD) {
+            high_window_.pop_front();
+            low_window_.pop_front();
+            close_window_.pop_front();
+        }
+        
+        if (close_window_.size() < K_PERIOD) return;
+        
+        prev_k_ = current_k_;
+        prev_d_ = current_d_;
+        
+        // Calculate %K
+        double highest_high = *std::max_element(high_window_.begin(), high_window_.end());
+        double lowest_low = *std::min_element(low_window_.begin(), low_window_.end());
+        double current_close = close_window_.back();
+        
+        if (highest_high > lowest_low) {
+            current_k_ = ((current_close - lowest_low) / (highest_high - lowest_low)) * 100.0;
+        }
+        
+        // Update %D calculation
+        k_values_.push_back(current_k_);
+        if (k_values_.size() > D_PERIOD) {
+            k_values_.pop_front();
+        }
+        
+        if (k_values_.size() == D_PERIOD) {
+            double sum_k = 0.0;
+            for (double k : k_values_) {
+                sum_k += k;
+            }
+            current_d_ = sum_k / D_PERIOD;
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_stochastic(data);
+        if (close_window_.size() < K_PERIOD || k_values_.size() < D_PERIOD) return false;
+        
+        // Bullish signal: %K crosses above %D in oversold territory
+        bool in_oversold = current_k_ < OVERSOLD && current_d_ < OVERSOLD;
+        bool bullish_cross = current_k_ > current_d_ && prev_k_ <= prev_d_;
+        
+        return in_oversold && bullish_cross;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_stochastic(data);
+        return current_k_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Stochastic_14_3";
+    }
+};
+
+// ============================================================================
+// 7. Williams %R Confluence
+// Formula: Williams %R = [(HighestHigh[n] - Close) / (HighestHigh[n] - LowestLow[n])] × -100
+// Range: 0 to -100, Signal: Oversold bounce from -80 level
+// ============================================================================
+class WilliamsRConfluence : public ConfluenceBase<WilliamsRConfluence> {
+private:
+    static constexpr int WR_PERIOD = 14;
+    static constexpr double OVERSOLD_LEVEL = -80.0;
+    static constexpr double OVERBOUGHT_LEVEL = -20.0;
+    
+    mutable std::deque<double> high_window_;
+    mutable std::deque<double> low_window_;
+    mutable double current_wr_ = -50.0;
+    mutable double prev_wr_ = -50.0;
+    
+    void update_williams_r(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double latest_price = data.latest_price();
+        if (latest_price <= 0.0) return;
+        
+        // Use price approximations for high/low
+        high_window_.push_back(latest_price * 1.001);
+        low_window_.push_back(latest_price * 0.999);
+        
+        if (high_window_.size() > WR_PERIOD) {
+            high_window_.pop_front();
+            low_window_.pop_front();
+        }
+        
+        if (high_window_.size() < WR_PERIOD) return;
+        
+        prev_wr_ = current_wr_;
+        
+        double highest_high = *std::max_element(high_window_.begin(), high_window_.end());
+        double lowest_low = *std::min_element(low_window_.begin(), low_window_.end());
+        
+        if (highest_high > lowest_low) {
+            current_wr_ = ((highest_high - latest_price) / (highest_high - lowest_low)) * -100.0;
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_williams_r(data);
+        if (high_window_.size() < WR_PERIOD) return false;
+        
+        // Signal: Williams %R bouncing from oversold territory
+        bool was_oversold = prev_wr_ <= OVERSOLD_LEVEL;
+        bool now_recovering = current_wr_ > OVERSOLD_LEVEL;
+        
+        return was_oversold && now_recovering;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_williams_r(data);
+        return current_wr_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Williams_R_14";
+    }
+};
+
+// ============================================================================
+// 8. Rate of Change (ROC) Confluence
+// Formula: ROC = [(Current Price - Price[n periods ago]) / Price[n periods ago]] × 100
+// Signal: ROC zero-line crossover with momentum confirmation
+// ============================================================================
+class ROCConfluence : public ConfluenceBase<ROCConfluence> {
+private:
+    static constexpr int ROC_PERIOD = 12;
+    static constexpr double ROC_THRESHOLD = 1.0; // 1% threshold for signal
+    
+    mutable std::deque<double> price_window_;
+    mutable double current_roc_ = 0.0;
+    mutable double prev_roc_ = 0.0;
+    
+    void update_roc(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double latest_price = data.latest_price();
+        if (latest_price <= 0.0) return;
+        
+        price_window_.push_back(latest_price);
+        if (price_window_.size() > ROC_PERIOD + 1) {
+            price_window_.pop_front();
+        }
+        
+        if (price_window_.size() <= ROC_PERIOD) return;
+        
+        prev_roc_ = current_roc_;
+        
+        double old_price = price_window_[0];
+        if (old_price > 0.0) {
+            current_roc_ = ((latest_price - old_price) / old_price) * 100.0;
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_roc(data);
+        if (price_window_.size() <= ROC_PERIOD) return false;
+        
+        // Signal: ROC crosses above zero with momentum
+        bool crosses_zero = current_roc_ > 0.0 && prev_roc_ <= 0.0;
+        bool has_momentum = current_roc_ > ROC_THRESHOLD;
+        
+        return crosses_zero && has_momentum;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_roc(data);
+        return current_roc_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "ROC_12";
+    }
+};
+
+// ============================================================================
+// 9. Commodity Channel Index (CCI) Confluence
+// Formula: CCI = (Typical Price - SMA of TP) / (0.015 × Mean Deviation)
+// Typical Price = (High + Low + Close) / 3, Signal: CCI extreme reversals
+// ============================================================================
+class CCIConfluence : public ConfluenceBase<CCIConfluence> {
+private:
+    static constexpr int CCI_PERIOD = 20;
+    static constexpr double CCI_CONSTANT = 0.015;
+    static constexpr double EXTREME_HIGH = 200.0;
+    static constexpr double EXTREME_LOW = -200.0;
+    static constexpr double SIGNAL_THRESHOLD = 100.0;
+    
+    mutable std::deque<double> typical_price_window_;
+    mutable double current_cci_ = 0.0;
+    mutable double prev_cci_ = 0.0;
+    
+    void update_cci(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double latest_price = data.latest_price();
+        if (latest_price <= 0.0) return;
+        
+        // Use latest_price as approximation for typical price (H+L+C)/3
+        double typical_price = latest_price;
+        typical_price_window_.push_back(typical_price);
+        
+        if (typical_price_window_.size() > CCI_PERIOD) {
+            typical_price_window_.pop_front();
+        }
+        
+        if (typical_price_window_.size() < CCI_PERIOD) return;
+        
+        prev_cci_ = current_cci_;
+        
+        // Calculate SMA of typical price
+        double sma = 0.0;
+        for (double tp : typical_price_window_) {
+            sma += tp;
+        }
+        sma /= CCI_PERIOD;
+        
+        // Calculate mean deviation
+        double mean_deviation = 0.0;
+        for (double tp : typical_price_window_) {
+            mean_deviation += std::abs(tp - sma);
+        }
+        mean_deviation /= CCI_PERIOD;
+        
+        if (mean_deviation > 0.0) {
+            current_cci_ = (typical_price - sma) / (CCI_CONSTANT * mean_deviation);
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_cci(data);
+        if (typical_price_window_.size() < CCI_PERIOD) return false;
+        
+        // Signal: CCI reversal from extreme levels
+        bool from_oversold = prev_cci_ <= EXTREME_LOW && current_cci_ > EXTREME_LOW;
+        bool bullish_momentum = current_cci_ > -SIGNAL_THRESHOLD;
+        
+        return from_oversold && bullish_momentum;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_cci(data);
+        return current_cci_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "CCI_20";
+    }
+};
+
+// ============================================================================
+// 10. Average Directional Index (ADX) Confluence
+// Formula: ADX = Smoothed MA of DX, where DX = 100 × |(+DI - -DI)| / (+DI + -DI)
+// +DI = 100 × (Smoothed +DM) / (Smoothed TR), Signal: ADX trend strength confirmation
+// ============================================================================
+class ADXConfluence : public ConfluenceBase<ADXConfluence> {
+private:
+    static constexpr int ADX_PERIOD = 14;
+    static constexpr double ADX_ALPHA = 1.0 / ADX_PERIOD;
+    static constexpr double TREND_THRESHOLD = 25.0;
+    static constexpr double STRONG_TREND = 35.0;
+    
+    mutable double plus_dm_ = 0.0;
+    mutable double minus_dm_ = 0.0;
+    mutable double true_range_ = 0.0;
+    mutable double plus_di_ = 0.0;
+    mutable double minus_di_ = 0.0;
+    mutable double adx_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable double prev_high_ = 0.0;
+    mutable double prev_low_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_adx(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        if (current_price <= 0.0) return;
+        
+        // Approximate high/low from current price
+        double current_high = current_price * 1.001;
+        double current_low = current_price * 0.999;
+        
+        if (!initialized_) {
+            prev_price_ = current_price;
+            prev_high_ = current_high;
+            prev_low_ = current_low;
+            initialized_ = true;
+            return;
+        }
+        
+        // Calculate directional movements
+        double up_move = current_high - prev_high_;
+        double down_move = prev_low_ - current_low;
+        
+        double current_plus_dm = (up_move > down_move && up_move > 0) ? up_move : 0;
+        double current_minus_dm = (down_move > up_move && down_move > 0) ? down_move : 0;
+        
+        // Calculate true range
+        double tr1 = current_high - current_low;
+        double tr2 = std::abs(current_high - prev_price_);
+        double tr3 = std::abs(current_low - prev_price_);
+        double current_tr = std::max({tr1, tr2, tr3});
+        
+        // Apply Wilder's smoothing
+        plus_dm_ = (plus_dm_ * (ADX_PERIOD - 1) + current_plus_dm) / ADX_PERIOD;
+        minus_dm_ = (minus_dm_ * (ADX_PERIOD - 1) + current_minus_dm) / ADX_PERIOD;
+        true_range_ = (true_range_ * (ADX_PERIOD - 1) + current_tr) / ADX_PERIOD;
+        
+        // Calculate directional indicators
+        if (true_range_ > 0) {
+            plus_di_ = 100.0 * plus_dm_ / true_range_;
+            minus_di_ = 100.0 * minus_dm_ / true_range_;
+            
+            // Calculate DX and ADX
+            double di_sum = plus_di_ + minus_di_;
+            if (di_sum > 0) {
+                double dx = 100.0 * std::abs(plus_di_ - minus_di_) / di_sum;
+                adx_ = (adx_ * (ADX_PERIOD - 1) + dx) / ADX_PERIOD;
+            }
+        }
+        
+        prev_price_ = current_price;
+        prev_high_ = current_high;
+        prev_low_ = current_low;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_adx(data);
+        if (!initialized_) return false;
+        
+        // Signal: Strong trending market with directional bias
+        bool strong_trend = adx_ > TREND_THRESHOLD;
+        bool upward_bias = plus_di_ > minus_di_;
+        
+        return strong_trend && upward_bias;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_adx(data);
+        return adx_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "ADX_14";
+    }
+};
+
+} // namespace trading

@@ -1,0 +1,328 @@
+// === Phase 2: Core Engine - CRTP Order Handler ===
+#pragma once
+
+#include <concepts>
+#include <type_traits>
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <optional>
+
+namespace trading {
+
+// Forward declarations
+struct OrderRequest;
+struct OrderResponse;
+enum class OrderType : uint8_t;
+enum class OrderStatus : uint8_t;
+
+// Order types supported by the system
+enum class OrderType : uint8_t {
+    MARKET = 0,
+    LIMIT = 1, 
+    STOP = 2,
+    STOP_LIMIT = 3,
+    IOC = 4,      // Immediate or Cancel
+    FOK = 5,      // Fill or Kill
+    ICEBERG = 6   // Hidden quantity
+};
+
+// Order status lifecycle
+enum class OrderStatus : uint8_t {
+    PENDING = 0,
+    VALIDATED = 1,
+    SUBMITTED = 2,
+    PARTIAL_FILL = 3,
+    FILLED = 4,
+    CANCELLED = 5,
+    REJECTED = 6,
+    EXPIRED = 7
+};
+
+// Compact order structure optimized for cache efficiency
+struct alignas(64) OrderRequest {
+    uint64_t order_id;
+    uint32_t ticker_id;
+    uint32_t account_id;
+    double price;
+    uint64_t quantity;
+    uint64_t timestamp_ns;
+    OrderType type;
+    uint8_t side;  // 0 = buy, 1 = sell
+    uint16_t flags;
+    char symbol[16];  // Null-terminated symbol
+    
+    OrderRequest() noexcept = default;
+    
+    OrderRequest(uint64_t id, uint32_t tid, double p, uint64_t q, OrderType t, uint8_t s) noexcept
+        : order_id(id), ticker_id(tid), account_id(0), price(p), quantity(q)
+        , timestamp_ns(0), type(t), side(s), flags(0) {
+        symbol[0] = '\0';
+    }
+};
+
+static_assert(sizeof(OrderRequest) == 64, "OrderRequest must fit in single cache line");
+
+// Order response with execution details
+struct alignas(32) OrderResponse {
+    uint64_t order_id;
+    uint64_t execution_timestamp_ns;
+    double executed_price;
+    uint64_t executed_quantity;
+    uint64_t remaining_quantity;
+    OrderStatus status;
+    uint8_t error_code;
+    uint16_t venue_id;
+    uint32_t execution_id;
+    
+    OrderResponse() noexcept = default;
+    
+    OrderResponse(uint64_t id, OrderStatus stat) noexcept
+        : order_id(id), execution_timestamp_ns(0), executed_price(0.0)
+        , executed_quantity(0), remaining_quantity(0), status(stat)
+        , error_code(0), venue_id(0), execution_id(0) {}
+};
+
+static_assert(sizeof(OrderResponse) == 32, "OrderResponse must fit in half cache line");
+
+// Concept to ensure derived classes implement required methods
+template<typename T>
+concept OrderHandlerConcept = requires(T t, const OrderRequest& req, OrderResponse& resp) {
+    // Core required methods
+    { t.validate_order_impl(req) } -> std::same_as<bool>;
+    { t.execute_order_impl(req, resp) } -> std::same_as<bool>;
+    { t.cancel_order_impl(req.order_id) } -> std::same_as<bool>;
+    { t.get_handler_name() } -> std::convertible_to<std::string>;
+    
+    // Optional methods with defaults
+    requires std::is_nothrow_move_constructible_v<T>;
+    requires std::is_nothrow_destructible_v<T>;
+};
+
+// CRTP base class for order handling with zero-cost polymorphism
+// Eliminates virtual function overhead while providing uniform interface
+template<typename Derived>
+class OrderHandler {
+    static_assert(OrderHandlerConcept<Derived>, "Derived class must implement OrderHandlerConcept");
+    
+private:
+    // Statistics tracking
+    mutable uint64_t orders_processed_;
+    mutable uint64_t orders_validated_;
+    mutable uint64_t orders_executed_;
+    mutable uint64_t orders_rejected_;
+    mutable uint64_t total_latency_ns_;
+    
+    // CRTP helper to get derived instance
+    constexpr Derived& derived() noexcept {
+        return static_cast<Derived&>(*this);
+    }
+    
+    constexpr const Derived& derived() const noexcept {
+        return static_cast<const Derived&>(*this);
+    }
+    
+public:
+    OrderHandler() noexcept 
+        : orders_processed_(0), orders_validated_(0), orders_executed_(0)
+        , orders_rejected_(0), total_latency_ns_(0) {
+    }
+    
+    // Non-copyable to prevent slicing
+    OrderHandler(const OrderHandler&) = delete;
+    OrderHandler& operator=(const OrderHandler&) = delete;
+    
+    // Move semantics
+    OrderHandler(OrderHandler&& other) noexcept
+        : orders_processed_(other.orders_processed_)
+        , orders_validated_(other.orders_validated_)
+        , orders_executed_(other.orders_executed_)
+        , orders_rejected_(other.orders_rejected_)
+        , total_latency_ns_(other.total_latency_ns_) {
+        other.reset_statistics();
+    }
+    
+    OrderHandler& operator=(OrderHandler&& other) noexcept {
+        if (this != &other) {
+            orders_processed_ = other.orders_processed_;
+            orders_validated_ = other.orders_validated_;
+            orders_executed_ = other.orders_executed_;
+            orders_rejected_ = other.orders_rejected_;
+            total_latency_ns_ = other.total_latency_ns_;
+            other.reset_statistics();
+        }
+        return *this;
+    }
+    
+    // Primary order processing interface - inlined for zero overhead
+    [[nodiscard]] bool process_order(const OrderRequest& request, OrderResponse& response) noexcept {
+        const auto start_time = std::chrono::steady_clock::now();
+        
+        ++orders_processed_;
+        
+        // Step 1: Validate order
+        if (!derived().validate_order_impl(request)) {
+            ++orders_rejected_;
+            response = OrderResponse(request.order_id, OrderStatus::REJECTED);
+            response.error_code = 1; // Validation failed
+            
+            const auto end_time = std::chrono::steady_clock::now();
+            total_latency_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                end_time - start_time).count();
+            
+            return false;
+        }
+        
+        ++orders_validated_;
+        
+        // Step 2: Execute order
+        const bool execution_success = derived().execute_order_impl(request, response);
+        
+        if (execution_success) {
+            ++orders_executed_;
+            response.execution_timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+        } else {
+            ++orders_rejected_;
+            response.status = OrderStatus::REJECTED;
+            response.error_code = 2; // Execution failed
+        }
+        
+        const auto end_time = std::chrono::steady_clock::now();
+        total_latency_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            end_time - start_time).count();
+        
+        return execution_success;
+    }
+    
+    // Cancel order interface
+    [[nodiscard]] bool cancel_order(uint64_t order_id) noexcept {
+        return derived().cancel_order_impl(order_id);
+    }
+    
+    // Batch processing for improved throughput
+    template<typename Container>
+    size_t process_order_batch(const Container& requests, std::vector<OrderResponse>& responses) noexcept {
+        responses.clear();
+        responses.reserve(requests.size());
+        
+        size_t successful_orders = 0;
+        
+        for (const auto& request : requests) {
+            OrderResponse response;
+            if (process_order(request, response)) {
+                ++successful_orders;
+            }
+            responses.emplace_back(std::move(response));
+        }
+        
+        return successful_orders;
+    }
+    
+    // Optional pre/post processing hooks - derived classes can override
+    virtual void pre_validation_hook(const OrderRequest& request) noexcept {
+        // Default: do nothing - derived class can override for logging, etc.
+        (void)request;
+    }
+    
+    virtual void post_execution_hook(const OrderRequest& request, const OrderResponse& response) noexcept {
+        // Default: do nothing - derived class can override for notifications, etc.
+        (void)request;
+        (void)response;
+    }
+    
+    // Handler identification
+    [[nodiscard]] std::string get_handler_name() const {
+        return derived().get_handler_name();
+    }
+    
+    // Performance statistics
+    [[nodiscard]] uint64_t orders_processed() const noexcept { return orders_processed_; }
+    [[nodiscard]] uint64_t orders_validated() const noexcept { return orders_validated_; }
+    [[nodiscard]] uint64_t orders_executed() const noexcept { return orders_executed_; }
+    [[nodiscard]] uint64_t orders_rejected() const noexcept { return orders_rejected_; }
+    
+    [[nodiscard]] double success_rate() const noexcept {
+        return orders_processed_ > 0 ? 
+            static_cast<double>(orders_executed_) / orders_processed_ : 0.0;
+    }
+    
+    [[nodiscard]] double validation_rate() const noexcept {
+        return orders_processed_ > 0 ? 
+            static_cast<double>(orders_validated_) / orders_processed_ : 0.0;
+    }
+    
+    [[nodiscard]] double average_latency_ns() const noexcept {
+        return orders_processed_ > 0 ? 
+            static_cast<double>(total_latency_ns_) / orders_processed_ : 0.0;
+    }
+    
+    [[nodiscard]] double average_latency_us() const noexcept {
+        return average_latency_ns() / 1000.0;
+    }
+    
+    // Reset statistics
+    void reset_statistics() noexcept {
+        orders_processed_ = 0;
+        orders_validated_ = 0;
+        orders_executed_ = 0;
+        orders_rejected_ = 0;
+        total_latency_ns_ = 0;
+    }
+};
+
+// Example implementation for testing and demonstration
+class SimpleOrderHandler : public OrderHandler<SimpleOrderHandler> {
+private:
+    uint64_t next_execution_id_;
+    
+public:
+    explicit SimpleOrderHandler() noexcept : next_execution_id_(1) {}
+    
+    // Required implementation: validate order
+    [[nodiscard]] bool validate_order_impl(const OrderRequest& request) noexcept {
+        // Basic validation rules
+        if (request.quantity == 0) return false;
+        if (request.price < 0.01 && request.type == OrderType::LIMIT) return false;
+        if (request.ticker_id == 0) return false;
+        if (request.symbol[0] == '\0') return false;
+        
+        return true;
+    }
+    
+    // Required implementation: execute order
+    [[nodiscard]] bool execute_order_impl(const OrderRequest& request, OrderResponse& response) noexcept {
+        // Simulate order execution
+        response.order_id = request.order_id;
+        response.execution_id = next_execution_id_++;
+        response.executed_price = request.price;
+        response.executed_quantity = request.quantity;
+        response.remaining_quantity = 0;
+        response.status = OrderStatus::FILLED;
+        response.venue_id = 1;  // Default venue
+        
+        return true;
+    }
+    
+    // Required implementation: cancel order
+    [[nodiscard]] bool cancel_order_impl(uint64_t order_id) noexcept {
+        // Simulate cancellation - in real implementation would check order book
+        (void)order_id;
+        return true;
+    }
+    
+    // Required implementation: handler identification
+    [[nodiscard]] std::string get_handler_name() const {
+        return "SimpleOrderHandler";
+    }
+};
+
+// Factory pattern for creating different handler types
+template<typename HandlerType, typename... Args>
+[[nodiscard]] std::unique_ptr<HandlerType> create_order_handler(Args&&... args) {
+    static_assert(std::is_base_of_v<OrderHandler<HandlerType>, HandlerType>, 
+                  "HandlerType must derive from OrderHandler");
+    return std::make_unique<HandlerType>(std::forward<Args>(args)...);
+}
+
+} // namespace trading

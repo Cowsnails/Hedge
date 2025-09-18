@@ -1,0 +1,298 @@
+// === Phase 2: Core Engine - Lock-Free SPSC Queue ===
+#pragma once
+
+#include <atomic>
+#include <memory>
+#include <array>
+#include <type_traits>
+#include <cassert>
+
+namespace trading {
+
+// Cache line size optimized for modern x86 processors
+static constexpr size_t CACHE_LINE_SIZE_SPSC = 128;  // 128 bytes for 112-core systems
+
+// Memory ordering optimized for x86-64 strong memory model
+// x86-64 guarantees:
+// - All loads are acquire operations
+// - All stores are release operations  
+// - Store-Load can be reordered, but that's handled by our queue design
+constexpr std::memory_order acquire_order = std::memory_order_acquire;
+constexpr std::memory_order release_order = std::memory_order_release;
+constexpr std::memory_order relaxed_order = std::memory_order_relaxed;
+
+// High-performance Single Producer Single Consumer Queue
+// Optimized for sub-microsecond latency on Xeon architectures
+template<typename T, size_t Capacity>
+class BoundedSPSCQueue {
+    // Capacity must be power of 2 for efficient modulo operations
+    static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be power of 2");
+    static_assert(Capacity >= 2, "Capacity must be at least 2");
+    static_assert(std::is_nothrow_move_constructible_v<T>, "T must be nothrow move constructible");
+    
+private:
+    // Separate cache lines to prevent false sharing between producer and consumer
+    // 128-byte alignment for 112-core systems reduces cache line contention
+    alignas(CACHE_LINE_SIZE_SPSC) std::atomic<size_t> write_index_;
+    alignas(CACHE_LINE_SIZE_SPSC) std::atomic<size_t> read_index_;
+    
+    // Cached indices to reduce atomic operations
+    // Producer caches last known read index
+    alignas(CACHE_LINE_SIZE_SPSC) mutable size_t cached_read_index_;
+    // Consumer caches last known write index  
+    alignas(CACHE_LINE_SIZE_SPSC) mutable size_t cached_write_index_;
+    
+    // Data buffer - aligned for optimal memory access
+    alignas(CACHE_LINE_SIZE_SPSC) std::array<T, Capacity> buffer_;
+    
+    // Compile-time mask for efficient modulo
+    static constexpr size_t INDEX_MASK = Capacity - 1;
+    
+public:
+    BoundedSPSCQueue() noexcept 
+        : write_index_(0)
+        , read_index_(0)
+        , cached_read_index_(0)
+        , cached_write_index_(0) {
+    }
+    
+    // Non-copyable to prevent accidental expensive operations
+    BoundedSPSCQueue(const BoundedSPSCQueue&) = delete;
+    BoundedSPSCQueue& operator=(const BoundedSPSCQueue&) = delete;
+    
+    // Move semantics for efficient transfer
+    BoundedSPSCQueue(BoundedSPSCQueue&& other) noexcept
+        : write_index_(other.write_index_.load(relaxed_order))
+        , read_index_(other.read_index_.load(relaxed_order))
+        , cached_read_index_(other.cached_read_index_)
+        , cached_write_index_(other.cached_write_index_)
+        , buffer_(std::move(other.buffer_)) {
+    }
+    
+    BoundedSPSCQueue& operator=(BoundedSPSCQueue&& other) noexcept {
+        if (this != &other) {
+            write_index_.store(other.write_index_.load(relaxed_order), relaxed_order);
+            read_index_.store(other.read_index_.load(relaxed_order), relaxed_order);
+            cached_read_index_ = other.cached_read_index_;
+            cached_write_index_ = other.cached_write_index_;
+            buffer_ = std::move(other.buffer_);
+        }
+        return *this;
+    }
+    
+    // Producer interface - called by single producer thread only
+    
+    // Try to enqueue item (non-blocking)
+    // Returns true on success, false if queue is full
+    [[nodiscard]] bool try_enqueue(const T& item) noexcept {
+        return try_enqueue_impl(item);
+    }
+    
+    [[nodiscard]] bool try_enqueue(T&& item) noexcept {
+        return try_enqueue_impl(std::move(item));
+    }
+    
+    // Emplace construct item directly in queue
+    template<typename... Args>
+    [[nodiscard]] bool try_emplace(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
+        const size_t current_write = write_index_.load(relaxed_order);
+        const size_t next_write = (current_write + 1) & INDEX_MASK;
+        
+        // Check if queue is full using cached read index first
+        if (next_write == cached_read_index_) {
+            // Update cached read index and check again
+            cached_read_index_ = read_index_.load(acquire_order);
+            if (next_write == cached_read_index_) {
+                return false;  // Queue is full
+            }
+        }
+        
+        // Construct item directly in buffer
+        if constexpr (std::is_nothrow_constructible_v<T, Args...>) {
+            new (&buffer_[current_write]) T(std::forward<Args>(args)...);
+        } else {
+            try {
+                new (&buffer_[current_write]) T(std::forward<Args>(args)...);
+            } catch (...) {
+                return false;
+            }
+        }
+        
+        // Release write - makes item visible to consumer
+        write_index_.store(next_write, release_order);
+        return true;
+    }
+    
+    // Consumer interface - called by single consumer thread only
+    
+    // Try to dequeue item (non-blocking)  
+    // Returns true on success, false if queue is empty
+    [[nodiscard]] bool try_dequeue(T& result) noexcept {
+        const size_t current_read = read_index_.load(relaxed_order);
+        
+        // Check if queue is empty using cached write index first
+        if (current_read == cached_write_index_) {
+            // Update cached write index and check again
+            cached_write_index_ = write_index_.load(acquire_order);
+            if (current_read == cached_write_index_) {
+                return false;  // Queue is empty
+            }
+        }
+        
+        // Move/copy item from buffer
+        if constexpr (std::is_nothrow_move_constructible_v<T>) {
+            result = std::move(buffer_[current_read]);
+        } else {
+            result = buffer_[current_read];
+        }
+        
+        // Destroy item in buffer if necessary
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            buffer_[current_read].~T();
+        }
+        
+        // Release read - makes slot available to producer
+        const size_t next_read = (current_read + 1) & INDEX_MASK;
+        read_index_.store(next_read, release_order);
+        return true;
+    }
+    
+    // Peek at front item without removing it
+    [[nodiscard]] bool try_peek(T& result) const noexcept {
+        const size_t current_read = read_index_.load(relaxed_order);
+        
+        if (current_read == cached_write_index_) {
+            cached_write_index_ = write_index_.load(acquire_order);
+            if (current_read == cached_write_index_) {
+                return false;  // Queue is empty
+            }
+        }
+        
+        result = buffer_[current_read];
+        return true;
+    }
+    
+    // Queue state queries
+    
+    [[nodiscard]] bool empty() const noexcept {
+        const size_t current_read = read_index_.load(relaxed_order);
+        const size_t current_write = write_index_.load(acquire_order);
+        return current_read == current_write;
+    }
+    
+    [[nodiscard]] bool full() const noexcept {
+        const size_t current_write = write_index_.load(relaxed_order);
+        const size_t current_read = read_index_.load(acquire_order);
+        const size_t next_write = (current_write + 1) & INDEX_MASK;
+        return next_write == current_read;
+    }
+    
+    // Approximate size - may be stale due to concurrent access
+    [[nodiscard]] size_t size() const noexcept {
+        const size_t current_write = write_index_.load(acquire_order);
+        const size_t current_read = read_index_.load(acquire_order);
+        return (current_write - current_read) & INDEX_MASK;
+    }
+    
+    [[nodiscard]] static constexpr size_t capacity() noexcept {
+        return Capacity - 1;  // One slot reserved to distinguish empty/full
+    }
+    
+    // Performance monitoring
+    [[nodiscard]] size_t memory_usage() const noexcept {
+        return sizeof(BoundedSPSCQueue) + (Capacity * sizeof(T));
+    }
+    
+    // Reset queue to empty state - NOT thread-safe!
+    void reset() noexcept {
+        // Clear any existing items
+        if constexpr (!std::is_trivially_destructible_v<T>) {
+            T temp;
+            while (try_dequeue(temp)) {
+                // Item destructed automatically
+            }
+        }
+        
+        write_index_.store(0, relaxed_order);
+        read_index_.store(0, relaxed_order);
+        cached_read_index_ = 0;
+        cached_write_index_ = 0;
+    }
+    
+private:
+    template<typename U>
+    [[nodiscard]] bool try_enqueue_impl(U&& item) noexcept {
+        const size_t current_write = write_index_.load(relaxed_order);
+        const size_t next_write = (current_write + 1) & INDEX_MASK;
+        
+        // Check if queue is full using cached read index first  
+        if (next_write == cached_read_index_) {
+            // Update cached read index and check again
+            cached_read_index_ = read_index_.load(acquire_order);
+            if (next_write == cached_read_index_) {
+                return false;  // Queue is full
+            }
+        }
+        
+        // Move/copy item into buffer
+        buffer_[current_write] = std::forward<U>(item);
+        
+        // Release write - makes item visible to consumer
+        write_index_.store(next_write, release_order);
+        return true;
+    }
+};
+
+// Convenience aliases for common queue types
+using TickDataQueue = BoundedSPSCQueue<TickData, 8192>;
+using MessageQueue = BoundedSPSCQueue<std::string, 4096>;
+
+// Multi-queue manager for handling multiple ticker streams
+template<typename T, size_t QueueCapacity, size_t MaxQueues = 1000>
+class SPSCQueuePool {
+private:
+    std::array<BoundedSPSCQueue<T, QueueCapacity>, MaxQueues> queues_;
+    std::array<bool, MaxQueues> active_;
+    size_t active_count_;
+    
+public:
+    SPSCQueuePool() : active_count_(0) {
+        active_.fill(false);
+    }
+    
+    // Get queue for specific ticker ID
+    BoundedSPSCQueue<T, QueueCapacity>& get_queue(size_t ticker_id) {
+        assert(ticker_id < MaxQueues);
+        
+        if (!active_[ticker_id]) {
+            active_[ticker_id] = true;
+            ++active_count_;
+        }
+        
+        return queues_[ticker_id];
+    }
+    
+    // Check if queue exists for ticker
+    [[nodiscard]] bool has_queue(size_t ticker_id) const noexcept {
+        return ticker_id < MaxQueues && active_[ticker_id];
+    }
+    
+    [[nodiscard]] size_t active_queues() const noexcept {
+        return active_count_;
+    }
+    
+    [[nodiscard]] size_t total_memory_usage() const noexcept {
+        return active_count_ * queues_[0].memory_usage();
+    }
+    
+    // Reset all active queues
+    void reset_all() noexcept {
+        for (size_t i = 0; i < MaxQueues; ++i) {
+            if (active_[i]) {
+                queues_[i].reset();
+            }
+        }
+    }
+};
+
+} // namespace trading

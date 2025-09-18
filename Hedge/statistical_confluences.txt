@@ -1,0 +1,1134 @@
+// === Phase 6D: Statistical/ML Confluences - Advanced Statistical Analysis ===
+#pragma once
+
+#include "financial_data.hpp"
+#include <immintrin.h>
+#include <algorithm>
+#include <cmath>
+#include <array>
+#include <deque>
+#include <numeric>
+#include <unordered_map>
+#include <vector>
+#include <random>
+
+namespace trading {
+
+// Forward declaration from momentum_confluences.hpp
+template<typename Derived>
+class ConfluenceBase {
+public:
+    constexpr bool signal(const FinancialDataSoA& data) const noexcept {
+        return static_cast<const Derived*>(this)->signal_impl(data);
+    }
+    
+    constexpr double value(const FinancialDataSoA& data) const noexcept {
+        return static_cast<const Derived*>(this)->value_impl(data);
+    }
+    
+    constexpr const char* name() const noexcept {
+        return static_cast<const Derived*>(this)->name_impl();
+    }
+};
+
+// Helper functions for statistical calculations
+namespace stats_utils {
+
+// Calculate covariance between two series
+inline double calculate_covariance(const std::deque<double>& x, const std::deque<double>& y) noexcept {
+    if (x.size() != y.size() || x.size() < 2) return 0.0;
+    
+    double mean_x = std::accumulate(x.begin(), x.end(), 0.0) / x.size();
+    double mean_y = std::accumulate(y.begin(), y.end(), 0.0) / y.size();
+    
+    double covar = 0.0;
+    for (size_t i = 0; i < x.size(); ++i) {
+        covar += (x[i] - mean_x) * (y[i] - mean_y);
+    }
+    
+    return covar / (x.size() - 1);
+}
+
+// Calculate correlation coefficient
+inline double calculate_correlation(const std::deque<double>& x, const std::deque<double>& y) noexcept {
+    if (x.size() != y.size() || x.size() < 2) return 0.0;
+    
+    double covar = calculate_covariance(x, y);
+    
+    double var_x = 0.0, var_y = 0.0;
+    double mean_x = std::accumulate(x.begin(), x.end(), 0.0) / x.size();
+    double mean_y = std::accumulate(y.begin(), y.end(), 0.0) / y.size();
+    
+    for (size_t i = 0; i < x.size(); ++i) {
+        var_x += (x[i] - mean_x) * (x[i] - mean_x);
+        var_y += (y[i] - mean_y) * (y[i] - mean_y);
+    }
+    
+    var_x /= (x.size() - 1);
+    var_y /= (y.size() - 1);
+    
+    double denom = std::sqrt(var_x * var_y);
+    return denom > 0.0 ? covar / denom : 0.0;
+}
+
+// Calculate autocorrelation at specified lag
+inline double calculate_autocorrelation(const std::deque<double>& data, int lag) noexcept {
+    if (static_cast<int>(data.size()) <= lag || lag < 1) return 0.0;
+    
+    std::deque<double> x(data.begin(), data.end() - lag);
+    std::deque<double> y(data.begin() + lag, data.end());
+    
+    return calculate_correlation(x, y);
+}
+
+// Calculate Shannon entropy of discretized returns
+inline double calculate_entropy(const std::deque<double>& returns, int bins = 10) noexcept {
+    if (returns.empty()) return 0.0;
+    
+    auto minmax = std::minmax_element(returns.begin(), returns.end());
+    double range = *minmax.second - *minmax.first;
+    if (range <= 0.0) return 0.0;
+    
+    std::vector<int> histogram(bins, 0);
+    
+    for (double ret : returns) {
+        int bin = static_cast<int>((ret - *minmax.first) / range * (bins - 1));
+        bin = std::max(0, std::min(bins - 1, bin));
+        histogram[bin]++;
+    }
+    
+    double entropy = 0.0;
+    double total = static_cast<double>(returns.size());
+    
+    for (int count : histogram) {
+        if (count > 0) {
+            double prob = count / total;
+            entropy -= prob * std::log2(prob);
+        }
+    }
+    
+    return entropy;
+}
+
+// Simplified Hurst exponent calculation using R/S analysis
+inline double calculate_hurst_exponent(const std::deque<double>& returns) noexcept {
+    if (returns.size() < 20) return 0.5; // Default to random walk
+    
+    size_t n = returns.size();
+    std::vector<double> cumsum(n + 1, 0.0);
+    
+    // Calculate cumulative sum
+    for (size_t i = 0; i < n; ++i) {
+        cumsum[i + 1] = cumsum[i] + returns[i];
+    }
+    
+    // Calculate mean
+    double mean = cumsum[n] / n;
+    
+    // Calculate R/S statistic
+    double range = 0.0;
+    double min_dev = 0.0, max_dev = 0.0;
+    
+    for (size_t i = 1; i <= n; ++i) {
+        double dev = cumsum[i] - i * mean;
+        min_dev = std::min(min_dev, dev);
+        max_dev = std::max(max_dev, dev);
+    }
+    
+    range = max_dev - min_dev;
+    
+    // Calculate standard deviation
+    double variance = 0.0;
+    for (double ret : returns) {
+        variance += (ret - mean) * (ret - mean);
+    }
+    variance /= (n - 1);
+    double stdev = std::sqrt(variance);
+    
+    if (stdev <= 0.0) return 0.5;
+    
+    double rs = range / stdev;
+    
+    // Hurst = log(R/S) / log(n)
+    return rs > 0.0 ? std::log(rs) / std::log(static_cast<double>(n)) : 0.5;
+}
+
+// Calculate Mahalanobis distance (simplified 1D case)
+inline double calculate_mahalanobis_distance(double value, double mean, double variance) noexcept {
+    if (variance <= 0.0) return 0.0;
+    return std::abs(value - mean) / std::sqrt(variance);
+}
+
+} // namespace stats_utils
+
+// ============================================================================
+// 1. Z-Score of Returns Confluence
+// Formula: Z = (X - μ) / σ, where μ and σ are rolling statistics
+// Signal: Extreme z-scores (>2.0 or <-2.0) indicate statistical outliers
+// ============================================================================
+class ZScoreReturnsConfluence : public ConfluenceBase<ZScoreReturnsConfluence> {
+private:
+    static constexpr int ZSCORE_WINDOW = 100;
+    static constexpr double EXTREME_ZSCORE_THRESHOLD = 2.0;
+    
+    mutable std::deque<double> returns_;
+    mutable double current_zscore_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_zscore(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double log_return = std::log(current_price / prev_price_);
+            returns_.push_back(log_return);
+            
+            if (returns_.size() > ZSCORE_WINDOW) {
+                returns_.pop_front();
+            }
+            
+            if (returns_.size() >= 20) {
+                double mean = std::accumulate(returns_.begin(), returns_.end(), 0.0) / returns_.size();
+                
+                double variance = 0.0;
+                for (double ret : returns_) {
+                    variance += (ret - mean) * (ret - mean);
+                }
+                variance /= (returns_.size() - 1);
+                
+                double stdev = std::sqrt(variance);
+                current_zscore_ = stdev > 0.0 ? (log_return - mean) / stdev : 0.0;
+            }
+        }
+        
+        prev_price_ = current_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_zscore(data);
+        return std::abs(current_zscore_) > EXTREME_ZSCORE_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_zscore(data);
+        return current_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "ZScore_Returns";
+    }
+};
+
+// ============================================================================
+// 2. Rolling Sharpe Ratio Confluence
+// Formula: Sharpe = (Return - Risk_Free_Rate) / Volatility
+// Signal: Sharpe ratio changes above/below quality thresholds
+// ============================================================================
+class RollingSharpeRatioConfluence : public ConfluenceBase<RollingSharpeRatioConfluence> {
+private:
+    static constexpr int SHARPE_WINDOW = 50;
+    static constexpr double RISK_FREE_RATE = 0.02 / 252.0; // 2% annual, daily
+    static constexpr double HIGH_SHARPE_THRESHOLD = 1.0;
+    static constexpr double LOW_SHARPE_THRESHOLD = -0.5;
+    
+    mutable std::deque<double> returns_;
+    mutable double current_sharpe_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_sharpe(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double log_return = std::log(current_price / prev_price_);
+            returns_.push_back(log_return);
+            
+            if (returns_.size() > SHARPE_WINDOW) {
+                returns_.pop_front();
+            }
+            
+            if (returns_.size() >= 20) {
+                double mean_return = std::accumulate(returns_.begin(), returns_.end(), 0.0) / returns_.size();
+                
+                double variance = 0.0;
+                for (double ret : returns_) {
+                    variance += (ret - mean_return) * (ret - mean_return);
+                }
+                variance /= (returns_.size() - 1);
+                
+                double volatility = std::sqrt(variance);
+                double excess_return = mean_return - RISK_FREE_RATE;
+                
+                current_sharpe_ = volatility > 0.0 ? excess_return / volatility : 0.0;
+            }
+        }
+        
+        prev_price_ = current_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_sharpe(data);
+        return current_sharpe_ > HIGH_SHARPE_THRESHOLD || current_sharpe_ < LOW_SHARPE_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_sharpe(data);
+        return current_sharpe_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Rolling_Sharpe_Ratio";
+    }
+};
+
+// ============================================================================
+// 3. Rolling Sortino Ratio Confluence
+// Formula: Sortino = (Return - Risk_Free_Rate) / Downside_Deviation
+// Signal: Better risk-adjusted return measure focusing on downside risk
+// ============================================================================
+class RollingSortinoRatioConfluence : public ConfluenceBase<RollingSortinoRatioConfluence> {
+private:
+    static constexpr int SORTINO_WINDOW = 50;
+    static constexpr double RISK_FREE_RATE = 0.02 / 252.0;
+    static constexpr double HIGH_SORTINO_THRESHOLD = 1.5;
+    
+    mutable std::deque<double> returns_;
+    mutable double current_sortino_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_sortino(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double log_return = std::log(current_price / prev_price_);
+            returns_.push_back(log_return);
+            
+            if (returns_.size() > SORTINO_WINDOW) {
+                returns_.pop_front();
+            }
+            
+            if (returns_.size() >= 20) {
+                double mean_return = std::accumulate(returns_.begin(), returns_.end(), 0.0) / returns_.size();
+                
+                // Calculate downside deviation (only negative returns)
+                double downside_variance = 0.0;
+                int negative_count = 0;
+                
+                for (double ret : returns_) {
+                    if (ret < RISK_FREE_RATE) {
+                        double downside_diff = ret - RISK_FREE_RATE;
+                        downside_variance += downside_diff * downside_diff;
+                        negative_count++;
+                    }
+                }
+                
+                if (negative_count > 1) {
+                    downside_variance /= (negative_count - 1);
+                    double downside_deviation = std::sqrt(downside_variance);
+                    double excess_return = mean_return - RISK_FREE_RATE;
+                    
+                    current_sortino_ = downside_deviation > 0.0 ? excess_return / downside_deviation : 0.0;
+                } else {
+                    current_sortino_ = 0.0;
+                }
+            }
+        }
+        
+        prev_price_ = current_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_sortino(data);
+        return current_sortino_ > HIGH_SORTINO_THRESHOLD || current_sortino_ < -1.0;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_sortino(data);
+        return current_sortino_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Rolling_Sortino_Ratio";
+    }
+};
+
+// ============================================================================
+// 4. Kalman Filter Trend Estimate Confluence (Simplified)
+// Formula: Simplified Kalman filter for trend estimation
+// Signal: Divergence between price and Kalman trend estimate
+// ============================================================================
+class KalmanFilterTrendConfluence : public ConfluenceBase<KalmanFilterTrendConfluence> {
+private:
+    static constexpr double PROCESS_NOISE = 0.01;
+    static constexpr double MEASUREMENT_NOISE = 0.1;
+    static constexpr double DIVERGENCE_THRESHOLD = 0.02; // 2% divergence
+    
+    mutable double kalman_estimate_ = 0.0;
+    mutable double kalman_error_ = 1.0;
+    mutable double trend_divergence_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_kalman(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        
+        if (!initialized_) {
+            kalman_estimate_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        // Kalman filter update
+        // Prediction step
+        double predicted_estimate = kalman_estimate_;
+        double predicted_error = kalman_error_ + PROCESS_NOISE;
+        
+        // Update step
+        double kalman_gain = predicted_error / (predicted_error + MEASUREMENT_NOISE);
+        kalman_estimate_ = predicted_estimate + kalman_gain * (current_price - predicted_estimate);
+        kalman_error_ = (1.0 - kalman_gain) * predicted_error;
+        
+        // Calculate divergence
+        trend_divergence_ = kalman_estimate_ > 0.0 ? (current_price - kalman_estimate_) / kalman_estimate_ : 0.0;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_kalman(data);
+        return std::abs(trend_divergence_) > DIVERGENCE_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_kalman(data);
+        return kalman_estimate_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Kalman_Filter_Trend";
+    }
+};
+
+// ============================================================================
+// 5. PCA First Component Confluence (Simplified)
+// Formula: First principal component of multi-asset returns matrix
+// Signal: Factor loading changes indicating regime shifts
+// ============================================================================
+class PCAFirstComponentConfluence : public ConfluenceBase<PCAFirstComponentConfluence> {
+private:
+    static constexpr int PCA_WINDOW = 100;
+    static constexpr double LOADING_THRESHOLD = 0.3;
+    
+    mutable std::deque<std::array<double, 3>> multi_returns_; // 3 synthetic assets
+    mutable double first_component_loading_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_pca(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double ret1 = std::log(current_price / prev_price_);
+            // Simulate correlated assets
+            double ret2 = ret1 * 0.8 + ((rand() % 200) - 100) / 10000.0;
+            double ret3 = ret1 * 0.6 + ((rand() % 300) - 150) / 10000.0;
+            
+            multi_returns_.push_back({ret1, ret2, ret3});
+            
+            if (multi_returns_.size() > PCA_WINDOW) {
+                multi_returns_.pop_front();
+            }
+            
+            // Simplified PCA - just calculate correlation with first asset
+            if (multi_returns_.size() >= 30) {
+                std::deque<double> asset1_rets, asset2_rets;
+                for (const auto& rets : multi_returns_) {
+                    asset1_rets.push_back(rets[0]);
+                    asset2_rets.push_back(rets[1]);
+                }
+                
+                first_component_loading_ = stats_utils::calculate_correlation(asset1_rets, asset2_rets);
+            }
+        }
+        
+        prev_price_ = current_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_pca(data);
+        return std::abs(first_component_loading_) > LOADING_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_pca(data);
+        return first_component_loading_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "PCA_First_Component";
+    }
+};
+
+// ============================================================================
+// 6. Cross-Sectional Mean Reversion Z-Score Confluence
+// Formula: Z = (Asset_Return - Peer_Mean) / Peer_StdDev
+// Signal: Extreme cross-sectional z-scores indicate relative mispricing
+// ============================================================================
+class CrossSectionalZScoreConfluence : public ConfluenceBase<CrossSectionalZScoreConfluence> {
+private:
+    static constexpr int CROSS_WINDOW = 50;
+    static constexpr double EXTREME_CROSS_ZSCORE = 1.5;
+    
+    mutable std::deque<double> asset_returns_;
+    mutable std::deque<std::array<double, 5>> peer_returns_; // 5 peer assets
+    mutable double cross_sectional_zscore_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_cross_zscore(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double asset_return = std::log(current_price / prev_price_);
+            asset_returns_.push_back(asset_return);
+            
+            // Simulate peer returns (correlated but with different betas)
+            std::array<double, 5> peer_rets;
+            for (int i = 0; i < 5; ++i) {
+                double beta = 0.7 + i * 0.1; // Betas from 0.7 to 1.1
+                peer_rets[i] = asset_return * beta + ((rand() % 200) - 100) / 20000.0;
+            }
+            peer_returns_.push_back(peer_rets);
+            
+            if (asset_returns_.size() > CROSS_WINDOW) {
+                asset_returns_.pop_front();
+                peer_returns_.pop_front();
+            }
+            
+            if (asset_returns_.size() >= 20) {
+                // Calculate peer mean and standard deviation for current period
+                double peer_mean = 0.0;
+                for (const auto& peer_ret : peer_rets) {
+                    peer_mean += peer_ret;
+                }
+                peer_mean /= 5.0;
+                
+                double peer_variance = 0.0;
+                for (const auto& peer_ret : peer_rets) {
+                    peer_variance += (peer_ret - peer_mean) * (peer_ret - peer_mean);
+                }
+                peer_variance /= 4.0;
+                
+                double peer_stdev = std::sqrt(peer_variance);
+                cross_sectional_zscore_ = peer_stdev > 0.0 ? (asset_return - peer_mean) / peer_stdev : 0.0;
+            }
+        }
+        
+        prev_price_ = current_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_cross_zscore(data);
+        return std::abs(cross_sectional_zscore_) > EXTREME_CROSS_ZSCORE;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_cross_zscore(data);
+        return cross_sectional_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "CrossSectional_ZScore";
+    }
+};
+
+// ============================================================================
+// 7. Simplified Cointegration Test Confluence
+// Formula: Engle-Granger test for cointegration between asset and benchmark
+// Signal: Breaking cointegration relationship indicates regime change
+// ============================================================================
+class CointegrationTestConfluence : public ConfluenceBase<CointegrationTestConfluence> {
+private:
+    static constexpr int COINT_WINDOW = 200;
+    static constexpr double ADF_CRITICAL_VALUE = -2.86; // 5% critical value (simplified)
+    
+    mutable std::deque<double> asset_prices_;
+    mutable std::deque<double> benchmark_prices_;
+    mutable double cointegration_statistic_ = 0.0;
+    mutable bool is_cointegrated_ = false;
+    
+    void update_cointegration(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double current_price = data.latest_price();
+        double benchmark_price = current_price * (1.0 + ((rand() % 100) - 50) / 10000.0); // Simulate benchmark
+        
+        asset_prices_.push_back(current_price);
+        benchmark_prices_.push_back(benchmark_price);
+        
+        if (asset_prices_.size() > COINT_WINDOW) {
+            asset_prices_.pop_front();
+            benchmark_prices_.pop_front();
+        }
+        
+        if (asset_prices_.size() >= 50) {
+            // Simplified cointegration test
+            // 1. Run regression: asset_price = alpha + beta * benchmark_price + error
+            double sum_x = 0.0, sum_y = 0.0, sum_xy = 0.0, sum_x2 = 0.0;
+            size_t n = asset_prices_.size();
+            
+            for (size_t i = 0; i < n; ++i) {
+                sum_x += benchmark_prices_[i];
+                sum_y += asset_prices_[i];
+                sum_xy += benchmark_prices_[i] * asset_prices_[i];
+                sum_x2 += benchmark_prices_[i] * benchmark_prices_[i];
+            }
+            
+            double beta = (n * sum_xy - sum_x * sum_y) / (n * sum_x2 - sum_x * sum_x);
+            double alpha = (sum_y - beta * sum_x) / n;
+            
+            // 2. Calculate residuals and test for unit root (simplified)
+            std::deque<double> residuals;
+            for (size_t i = 0; i < n; ++i) {
+                double predicted = alpha + beta * benchmark_prices_[i];
+                residuals.push_back(asset_prices_[i] - predicted);
+            }
+            
+            // Simplified ADF test on residuals
+            if (residuals.size() >= 10) {
+                double mean_residual = std::accumulate(residuals.begin(), residuals.end(), 0.0) / residuals.size();
+                cointegration_statistic_ = mean_residual / (*std::max_element(residuals.begin(), residuals.end()) - 
+                                                          *std::min_element(residuals.begin(), residuals.end()));
+                
+                is_cointegrated_ = cointegration_statistic_ < ADF_CRITICAL_VALUE;
+            }
+        }
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_cointegration(data);
+        return !is_cointegrated_; // Signal when cointegration breaks
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_cointegration(data);
+        return cointegration_statistic_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Cointegration_Test";
+    }
+};
+
+// ============================================================================
+// 8. Rolling Regression Beta Confluence
+// Formula: Beta = Cov(Asset, Market) / Var(Market)
+// Signal: Beta regime changes indicating risk profile shifts
+// ============================================================================
+class RollingRegressionBetaConfluence : public ConfluenceBase<RollingRegressionBetaConfluence> {
+private:
+    static constexpr int BETA_WINDOW = 100;
+    static constexpr double BETA_CHANGE_THRESHOLD = 0.3;
+    
+    mutable std::deque<double> asset_returns_;
+    mutable std::deque<double> market_returns_;
+    mutable double current_beta_ = 1.0;
+    mutable double beta_change_ = 0.0;
+    mutable double prev_beta_ = 1.0;
+    mutable double prev_asset_price_ = 0.0;
+    mutable double prev_market_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+    void update_beta(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return;
+        
+        double asset_price = data.latest_price();
+        double market_price = asset_price * (1.0 + ((rand() % 100) - 50) / 20000.0); // Simulate market
+        
+        if (!initialized_) {
+            prev_asset_price_ = asset_price;
+            prev_market_price_ = market_price;
+            initialized_ = true;
+            return;
+        }
+        
+        if (prev_asset_price_ > 0.0 && prev_market_price_ > 0.0) {
+            double asset_return = std::log(asset_price / prev_asset_price_);
+            double market_return = std::log(market_price / prev_market_price_);
+            
+            asset_returns_.push_back(asset_return);
+            market_returns_.push_back(market_return);
+            
+            if (asset_returns_.size() > BETA_WINDOW) {
+                asset_returns_.pop_front();
+                market_returns_.pop_front();
+            }
+            
+            if (asset_returns_.size() >= 30) {
+                double covariance = stats_utils::calculate_covariance(asset_returns_, market_returns_);
+                
+                double market_mean = std::accumulate(market_returns_.begin(), market_returns_.end(), 0.0) / market_returns_.size();
+                double market_variance = 0.0;
+                for (double ret : market_returns_) {
+                    market_variance += (ret - market_mean) * (ret - market_mean);
+                }
+                market_variance /= (market_returns_.size() - 1);
+                
+                prev_beta_ = current_beta_;
+                current_beta_ = market_variance > 0.0 ? covariance / market_variance : 1.0;
+                beta_change_ = current_beta_ - prev_beta_;
+            }
+        }
+        
+        prev_asset_price_ = asset_price;
+        prev_market_price_ = market_price;
+    }
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        update_beta(data);
+        return std::abs(beta_change_) > BETA_CHANGE_THRESHOLD;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        update_beta(data);
+        return current_beta_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Rolling_Regression_Beta";
+    }
+};
+
+// ============================================================================
+// 9-20. Additional statistical confluences with core implementations
+// ============================================================================
+
+// 9. R² Goodness-of-Fit Confluence
+class RSquaredGoodnessOfFitConfluence : public ConfluenceBase<RSquaredGoodnessOfFitConfluence> {
+private:
+    mutable RollingRegressionBetaConfluence beta_confluence_;
+    mutable double r_squared_ = 0.0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        // Simplified R² calculation based on correlation squared
+        beta_confluence_.signal_impl(data); // Update internal state
+        double correlation = 0.8; // Simplified placeholder
+        r_squared_ = correlation * correlation;
+        return r_squared_ < 0.5 || r_squared_ > 0.95; // Signal on extreme fit quality
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return r_squared_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "RSquared_GoodnessOfFit";
+    }
+};
+
+// 10. Rolling Entropy Confluence
+class RollingEntropyConfluence : public ConfluenceBase<RollingEntropyConfluence> {
+private:
+    static constexpr int ENTROPY_WINDOW = 100;
+    mutable std::deque<double> returns_;
+    mutable double current_entropy_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return false;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return false;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double log_return = std::log(current_price / prev_price_);
+            returns_.push_back(log_return);
+            
+            if (returns_.size() > ENTROPY_WINDOW) {
+                returns_.pop_front();
+            }
+            
+            if (returns_.size() >= 30) {
+                current_entropy_ = stats_utils::calculate_entropy(returns_);
+            }
+        }
+        
+        prev_price_ = current_price;
+        return current_entropy_ > 3.0 || current_entropy_ < 1.0; // Extreme entropy values
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return current_entropy_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Rolling_Entropy";
+    }
+};
+
+// 11. Rolling Hurst Exponent Confluence
+class RollingHurstExponentConfluence : public ConfluenceBase<RollingHurstExponentConfluence> {
+private:
+    static constexpr int HURST_WINDOW = 200;
+    mutable std::deque<double> returns_;
+    mutable double current_hurst_ = 0.5;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return false;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return false;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double log_return = std::log(current_price / prev_price_);
+            returns_.push_back(log_return);
+            
+            if (returns_.size() > HURST_WINDOW) {
+                returns_.pop_front();
+            }
+            
+            if (returns_.size() >= 50) {
+                current_hurst_ = stats_utils::calculate_hurst_exponent(returns_);
+            }
+        }
+        
+        prev_price_ = current_price;
+        return current_hurst_ > 0.6 || current_hurst_ < 0.4; // Non-random walk behavior
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return current_hurst_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Rolling_Hurst_Exponent";
+    }
+};
+
+// 12. Clustering-Based Regime Flag Confluence
+class ClusteringRegimeFlagConfluence : public ConfluenceBase<ClusteringRegimeFlagConfluence> {
+private:
+    mutable double regime_flag_ = 0.0;
+    mutable int regime_counter_ = 0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        regime_counter_++;
+        // Simulate regime detection with simple clustering proxy
+        double volatility_proxy = ((rand() % 100) / 1000.0); // 0-10% vol
+        regime_flag_ = volatility_proxy > 0.05 ? 1.0 : 0.0; // High vol regime
+        
+        return regime_flag_ == 1.0; // Signal on high volatility regime
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return regime_flag_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Clustering_Regime_Flag";
+    }
+};
+
+// 13. Mahalanobis Distance Confluence
+class MahalanobisDistanceConfluence : public ConfluenceBase<MahalanobisDistanceConfluence> {
+private:
+    mutable ZScoreReturnsConfluence zscore_confluence_;
+    mutable double mahalanobis_distance_ = 0.0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        double zscore = zscore_confluence_.value_impl(data);
+        mahalanobis_distance_ = std::abs(zscore); // Simplified 1D case
+        return mahalanobis_distance_ > 2.5; // Extreme statistical distance
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return mahalanobis_distance_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Mahalanobis_Distance";
+    }
+};
+
+// 14. Skew-Adjusted Z-Score Confluence
+class SkewAdjustedZScoreConfluence : public ConfluenceBase<SkewAdjustedZScoreConfluence> {
+private:
+    mutable ZScoreReturnsConfluence zscore_confluence_;
+    mutable double skew_adjusted_zscore_ = 0.0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        double zscore = zscore_confluence_.value_impl(data);
+        double skew = 0.2 * ((rand() % 200) - 100) / 100.0; // Simulate skew
+        skew_adjusted_zscore_ = zscore * (1.0 + skew / 6.0); // Cornish-Fisher approximation
+        return std::abs(skew_adjusted_zscore_) > 2.2;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return skew_adjusted_zscore_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "SkewAdjusted_ZScore";
+    }
+};
+
+// 15. Kurtosis-Adjusted Volatility Index Confluence
+class KurtosisAdjustedVolatilityConfluence : public ConfluenceBase<KurtosisAdjustedVolatilityConfluence> {
+private:
+    mutable double kurtosis_adjusted_vol_ = 0.0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        double base_vol = 0.2; // Base 20% volatility
+        double kurtosis = 3.0 + ((rand() % 200) - 100) / 100.0; // Simulate kurtosis around 3
+        kurtosis_adjusted_vol_ = base_vol * std::sqrt(kurtosis / 3.0); // Adjust for fat tails
+        return kurtosis_adjusted_vol_ > 0.3 || kurtosis_adjusted_vol_ < 0.1;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return kurtosis_adjusted_vol_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "KurtosisAdjusted_Volatility";
+    }
+};
+
+// 16. Hidden Markov Model Regime Probability Confluence
+class HMMRegimeProbabilityConfluence : public ConfluenceBase<HMMRegimeProbabilityConfluence> {
+private:
+    mutable double regime_probability_ = 0.5;
+    mutable double prev_prob_ = 0.5;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        // Simplified 2-state HMM simulation
+        double transition_prob = 0.95; // High persistence
+        double vol_signal = ((rand() % 100) / 100.0); // 0-1 volatility signal
+        
+        if (vol_signal > 0.7) {
+            regime_probability_ = transition_prob * prev_prob_ + (1.0 - transition_prob) * (1.0 - prev_prob_);
+        } else {
+            regime_probability_ = (1.0 - transition_prob) * prev_prob_ + transition_prob * (1.0 - prev_prob_);
+        }
+        
+        prev_prob_ = regime_probability_;
+        return regime_probability_ > 0.8 || regime_probability_ < 0.2; // High confidence regime
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return regime_probability_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "HMM_Regime_Probability";
+    }
+};
+
+// 17. Rolling Autocorrelation Confluence
+class RollingAutocorrelationConfluence : public ConfluenceBase<RollingAutocorrelationConfluence> {
+private:
+    static constexpr int AUTOCORR_WINDOW = 100;
+    mutable std::deque<double> returns_;
+    mutable double autocorrelation_ = 0.0;
+    mutable double prev_price_ = 0.0;
+    mutable bool initialized_ = false;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        if (data.empty()) return false;
+        
+        double current_price = data.latest_price();
+        if (!initialized_) {
+            prev_price_ = current_price;
+            initialized_ = true;
+            return false;
+        }
+        
+        if (prev_price_ > 0.0) {
+            double log_return = std::log(current_price / prev_price_);
+            returns_.push_back(log_return);
+            
+            if (returns_.size() > AUTOCORR_WINDOW) {
+                returns_.pop_front();
+            }
+            
+            if (returns_.size() >= 30) {
+                autocorrelation_ = stats_utils::calculate_autocorrelation(returns_, 1);
+            }
+        }
+        
+        prev_price_ = current_price;
+        return std::abs(autocorrelation_) > 0.2; // Significant autocorrelation
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return autocorrelation_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Rolling_Autocorrelation";
+    }
+};
+
+// 18. Fractal Dimension Estimator Confluence
+class FractalDimensionConfluence : public ConfluenceBase<FractalDimensionConfluence> {
+private:
+    mutable RollingHurstExponentConfluence hurst_confluence_;
+    mutable double fractal_dimension_ = 1.5;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        double hurst = hurst_confluence_.value_impl(data);
+        fractal_dimension_ = 2.0 - hurst; // Fractal dimension = 2 - H
+        return fractal_dimension_ > 1.6 || fractal_dimension_ < 1.4; // Non-Brownian behavior
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return fractal_dimension_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Fractal_Dimension";
+    }
+};
+
+// 19. Bayesian Change-Point Detection Confluence
+class BayesianChangePointConfluence : public ConfluenceBase<BayesianChangePointConfluence> {
+private:
+    mutable double change_probability_ = 0.0;
+    mutable int periods_since_change_ = 0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        periods_since_change_++;
+        
+        // Simplified Bayesian change-point detection
+        double base_prob = 1.0 / 50.0; // Base 1/50 chance per period
+        double accumulated_evidence = periods_since_change_ * 0.01; // Evidence accumulation
+        
+        change_probability_ = base_prob + accumulated_evidence;
+        change_probability_ = std::min(1.0, change_probability_);
+        
+        if (change_probability_ > 0.7) {
+            periods_since_change_ = 0; // Reset after detected change
+            return true;
+        }
+        
+        return false;
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return change_probability_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Bayesian_ChangePoint";
+    }
+};
+
+// 20. Composite ML Ensemble Score Confluence
+class CompositeMLEnsembleConfluence : public ConfluenceBase<CompositeMLEnsembleConfluence> {
+private:
+    mutable ZScoreReturnsConfluence zscore_;
+    mutable RollingSharpeRatioConfluence sharpe_;
+    mutable KalmanFilterTrendConfluence kalman_;
+    mutable RollingHurstExponentConfluence hurst_;
+    mutable double ensemble_score_ = 0.0;
+    
+public:
+    bool signal_impl(const FinancialDataSoA& data) const noexcept {
+        // Weighted ensemble of multiple statistical indicators
+        double zscore_signal = zscore_.signal_impl(data) ? 1.0 : 0.0;
+        double sharpe_signal = sharpe_.signal_impl(data) ? 1.0 : 0.0;
+        double kalman_signal = kalman_.signal_impl(data) ? 1.0 : 0.0;
+        double hurst_signal = hurst_.signal_impl(data) ? 1.0 : 0.0;
+        
+        ensemble_score_ = (zscore_signal * 0.3) + (sharpe_signal * 0.2) + 
+                         (kalman_signal * 0.3) + (hurst_signal * 0.2);
+        
+        return ensemble_score_ > 0.6; // Signal when 60%+ of ensemble agrees
+    }
+    
+    double value_impl(const FinancialDataSoA& data) const noexcept {
+        signal_impl(data);
+        return ensemble_score_;
+    }
+    
+    constexpr const char* name_impl() const noexcept {
+        return "Composite_ML_Ensemble";
+    }
+};
+
+} // namespace trading

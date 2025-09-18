@@ -1,0 +1,599 @@
+// === Phase 5: NUMA-Aware Thread Pool for Xeon 6746E Scaling ===
+#pragma once
+
+#include <thread>
+#include <atomic>
+#include <vector>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
+#include <functional>
+#include <array>
+#include <chrono>
+#include <iostream>
+#include <algorithm>
+#include <numeric>
+
+#ifdef __linux__
+#include <numa.h>
+#include <sched.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/getcpu.h>
+#endif
+
+namespace trading {
+
+// NUMA topology detection and management
+class NUMATopology {
+public:
+    struct NUMANode {
+        int node_id;
+        std::vector<int> cpu_cores;
+        size_t memory_size_mb;
+        bool available;
+        
+        NUMANode(int id) : node_id(id), memory_size_mb(0), available(false) {}
+    };
+    
+private:
+    std::vector<NUMANode> numa_nodes_;
+    int total_cores_;
+    bool numa_available_;
+    
+public:
+    NUMATopology() : total_cores_(0), numa_available_(false) {
+        detect_topology();
+    }
+    
+    bool is_numa_available() const { return numa_available_; }
+    int get_total_cores() const { return total_cores_; }
+    size_t get_numa_node_count() const { return numa_nodes_.size(); }
+    
+    const std::vector<NUMANode>& get_numa_nodes() const { return numa_nodes_; }
+    
+    // Get optimal CPU cores for Xeon 6746E trading workload
+    std::vector<int> get_trading_cores() const {
+        std::vector<int> trading_cores;
+        
+        if (!numa_available_) {
+            // Fallback: use cores 8-111, leaving 0-7 for system
+            for (int i = 8; i < std::min(112, total_cores_); ++i) {
+                trading_cores.push_back(i);
+            }
+            return trading_cores;
+        }
+        
+        // For NUMA systems: distribute cores across nodes
+        // Reserve first 2 cores per node for system tasks
+        for (const auto& node : numa_nodes_) {
+            if (!node.available || node.cpu_cores.size() < 4) continue;
+            
+            // Use cores 2+ from each node for trading
+            for (size_t i = 2; i < node.cpu_cores.size(); ++i) {
+                trading_cores.push_back(node.cpu_cores[i]);
+            }
+        }
+        
+        return trading_cores;
+    }
+    
+    // Get NUMA node for specific CPU core
+    int get_numa_node_for_cpu(int cpu_id) const {
+        if (!numa_available_) return 0;
+        
+        for (const auto& node : numa_nodes_) {
+            if (std::find(node.cpu_cores.begin(), node.cpu_cores.end(), cpu_id) != node.cpu_cores.end()) {
+                return node.node_id;
+            }
+        }
+        return 0; // Fallback
+    }
+    
+    void print_topology() const {
+        std::cout << "=== NUMA Topology ===\n";
+        std::cout << "NUMA available: " << (numa_available_ ? "Yes" : "No") << "\n";
+        std::cout << "Total cores: " << total_cores_ << "\n";
+        std::cout << "NUMA nodes: " << numa_nodes_.size() << "\n";
+        
+        for (const auto& node : numa_nodes_) {
+            if (!node.available) continue;
+            std::cout << "Node " << node.node_id 
+                     << ": " << node.cpu_cores.size() << " cores, "
+                     << node.memory_size_mb << " MB\n";
+            std::cout << "  Cores: ";
+            for (size_t i = 0; i < std::min(size_t(16), node.cpu_cores.size()); ++i) {
+                std::cout << node.cpu_cores[i] << " ";
+                if (i == 15 && node.cpu_cores.size() > 16) {
+                    std::cout << "... (+" << (node.cpu_cores.size() - 16) << " more)";
+                }
+            }
+            std::cout << "\n";
+        }
+    }
+
+private:
+    void detect_topology() {
+#ifdef __linux__
+        if (numa_available() == -1) {
+            detect_fallback_topology();
+            return;
+        }
+        
+        numa_available_ = true;
+        int max_node = numa_max_node();
+        
+        for (int node = 0; node <= max_node; ++node) {
+            if (numa_bitmask_isbitset(numa_nodes_ptr, node)) {
+                NUMANode numa_node(node);
+                numa_node.available = true;
+                
+                // Get memory size
+                long long memory_size;
+                if (numa_node_size64(node, &memory_size) == 0) {
+                    numa_node.memory_size_mb = memory_size / (1024 * 1024);
+                }
+                
+                // Get CPUs for this node
+                struct bitmask* cpus = numa_allocate_cpumask();
+                if (numa_node_to_cpus(node, cpus) == 0) {
+                    for (int cpu = 0; cpu < numa_num_possible_cpus(); ++cpu) {
+                        if (numa_bitmask_isbitset(cpus, cpu)) {
+                            numa_node.cpu_cores.push_back(cpu);
+                        }
+                    }
+                }
+                numa_free_cpumask(cpus);
+                
+                numa_nodes_.push_back(std::move(numa_node));
+            }
+        }
+        
+        total_cores_ = numa_num_possible_cpus();
+#else
+        detect_fallback_topology();
+#endif
+    }
+    
+    void detect_fallback_topology() {
+        numa_available_ = false;
+        total_cores_ = std::thread::hardware_concurrency();
+        
+        // Create single pseudo-NUMA node
+        NUMANode single_node(0);
+        single_node.available = true;
+        single_node.memory_size_mb = 0; // Unknown
+        
+        for (int i = 0; i < total_cores_; ++i) {
+            single_node.cpu_cores.push_back(i);
+        }
+        
+        numa_nodes_.push_back(std::move(single_node));
+    }
+};
+
+// CPU affinity management
+class CPUAffinity {
+public:
+    static bool set_thread_affinity(std::thread& thread, int cpu_id) {
+#ifdef __linux__
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(cpu_id, &cpuset);
+        
+        int result = pthread_setaffinity_np(thread.native_handle(), sizeof(cpu_set_t), &cpuset);
+        return result == 0;
+#else
+        // Not supported on non-Linux platforms
+        (void)thread;
+        (void)cpu_id;
+        return false;
+#endif
+    }
+    
+    static bool set_current_thread_affinity(int cpu_id) {
+#ifdef __linux__
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(cpu_id, &cpuset);
+        
+        int result = sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+        return result == 0;
+#else
+        (void)cpu_id;
+        return false;
+#endif
+    }
+    
+    static int get_current_cpu() {
+#ifdef __linux__
+        return sched_getcpu();
+#else
+        return -1;
+#endif
+    }
+};
+
+// Work item for thread pool
+template<typename T>
+struct WorkItem {
+    std::function<void(T&)> task;
+    T data;
+    uint32_t ticker_id;
+    std::chrono::steady_clock::time_point submit_time;
+    
+    WorkItem() = default;
+    WorkItem(std::function<void(T&)> t, T d, uint32_t tid)
+        : task(std::move(t)), data(std::move(d)), ticker_id(tid)
+        , submit_time(std::chrono::steady_clock::now()) {}
+};
+
+// NUMA-aware worker thread
+template<typename WorkType>
+class NUMAWorkerThread {
+private:
+    std::thread worker_thread_;
+    std::atomic<bool> running_;
+    std::atomic<bool> should_stop_;
+    
+    // Work queue
+    std::queue<WorkItem<WorkType>> work_queue_;
+    mutable std::mutex queue_mutex_;
+    std::condition_variable queue_condition_;
+    
+    // NUMA binding
+    int cpu_id_;
+    int numa_node_;
+    
+    // Statistics
+    std::atomic<uint64_t> tasks_processed_{0};
+    std::atomic<uint64_t> total_processing_time_ns_{0};
+    std::atomic<uint64_t> queue_waits_{0};
+    std::atomic<uint64_t> max_queue_size_{0};
+    
+public:
+    NUMAWorkerThread(int cpu_id, int numa_node) 
+        : running_(false), should_stop_(false), cpu_id_(cpu_id), numa_node_(numa_node) {}
+    
+    ~NUMAWorkerThread() {
+        stop();
+    }
+    
+    bool start() {
+        if (running_.exchange(true)) {
+            return false; // Already running
+        }
+        
+        should_stop_.store(false);
+        worker_thread_ = std::thread([this] { worker_loop(); });
+        
+        // Set CPU affinity
+        if (!CPUAffinity::set_thread_affinity(worker_thread_, cpu_id_)) {
+            std::cerr << "Warning: Failed to set CPU affinity for core " << cpu_id_ << "\n";
+        }
+        
+        return true;
+    }
+    
+    void stop() {
+        if (!running_.exchange(false)) {
+            return; // Already stopped
+        }
+        
+        should_stop_.store(true);
+        queue_condition_.notify_all();
+        
+        if (worker_thread_.joinable()) {
+            worker_thread_.join();
+        }
+    }
+    
+    bool submit_work(WorkItem<WorkType> work_item) {
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            work_queue_.push(std::move(work_item));
+            
+            // Update max queue size
+            size_t current_size = work_queue_.size();
+            uint64_t current_max = max_queue_size_.load();
+            while (current_size > current_max && 
+                   !max_queue_size_.compare_exchange_weak(current_max, current_size)) {
+                // Retry
+            }
+        }
+        
+        queue_condition_.notify_one();
+        return true;
+    }
+    
+    // Statistics
+    uint64_t get_tasks_processed() const { return tasks_processed_.load(); }
+    double get_average_processing_time_us() const {
+        uint64_t tasks = tasks_processed_.load();
+        uint64_t total_time = total_processing_time_ns_.load();
+        return tasks > 0 ? static_cast<double>(total_time) / tasks / 1000.0 : 0.0;
+    }
+    uint64_t get_queue_waits() const { return queue_waits_.load(); }
+    uint64_t get_max_queue_size() const { return max_queue_size_.load(); }
+    size_t get_current_queue_size() const {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        return work_queue_.size();
+    }
+    
+    int get_cpu_id() const { return cpu_id_; }
+    int get_numa_node() const { return numa_node_; }
+
+private:
+    void worker_loop() {
+        // Allocate memory on local NUMA node
+#ifdef __linux__
+        if (numa_node_ >= 0) {
+            numa_set_preferred(numa_node_);
+        }
+#endif
+        
+        while (!should_stop_.load()) {
+            WorkItem<WorkType> work_item;
+            
+            // Get work from queue
+            {
+                std::unique_lock<std::mutex> lock(queue_mutex_);
+                
+                if (work_queue_.empty()) {
+                    queue_waits_.fetch_add(1);
+                    queue_condition_.wait_for(lock, std::chrono::microseconds(100));
+                    continue;
+                }
+                
+                work_item = std::move(work_queue_.front());
+                work_queue_.pop();
+            }
+            
+            // Process work item
+            auto start_time = std::chrono::steady_clock::now();
+            
+            try {
+                work_item.task(work_item.data);
+            } catch (const std::exception& e) {
+                std::cerr << "Worker thread " << cpu_id_ << " caught exception: " << e.what() << "\n";
+            }
+            
+            auto end_time = std::chrono::steady_clock::now();
+            auto processing_time = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                end_time - start_time).count();
+            
+            tasks_processed_.fetch_add(1);
+            total_processing_time_ns_.fetch_add(processing_time);
+        }
+    }
+};
+
+// Main NUMA-aware thread pool
+template<typename WorkType>
+class NUMAThreadPool {
+private:
+    static constexpr size_t MAX_WORKERS = 128;
+    static constexpr size_t TICKERS_PER_WORKER = 10; // Optimal load per worker
+    
+    NUMATopology numa_topology_;
+    std::vector<std::unique_ptr<NUMAWorkerThread<WorkType>>> workers_;
+    std::vector<int> worker_cpu_mapping_;
+    
+    // Ticker to worker mapping
+    std::array<size_t, 1000> ticker_to_worker_;
+    size_t active_workers_;
+    
+    // Load balancing
+    std::atomic<size_t> round_robin_counter_{0};
+    
+    // Pool statistics
+    std::atomic<uint64_t> total_submissions_{0};
+    std::atomic<uint64_t> submission_failures_{0};
+    
+public:
+    NUMAThreadPool() : active_workers_(0) {
+        ticker_to_worker_.fill(0);
+        initialize_workers();
+    }
+    
+    ~NUMAThreadPool() {
+        stop_all_workers();
+    }
+    
+    bool start() {
+        std::cout << "Starting NUMA thread pool...\n";
+        numa_topology_.print_topology();
+        
+        bool all_started = true;
+        for (auto& worker : workers_) {
+            if (!worker->start()) {
+                all_started = false;
+                std::cerr << "Failed to start worker on CPU " << worker->get_cpu_id() << "\n";
+            }
+        }
+        
+        std::cout << "Started " << workers_.size() << " worker threads\n";
+        return all_started;
+    }
+    
+    void stop() {
+        stop_all_workers();
+    }
+    
+    // Submit work for specific ticker
+    bool submit_ticker_work(uint32_t ticker_id, WorkItem<WorkType> work_item) {
+        if (ticker_id >= ticker_to_worker_.size()) {
+            submission_failures_.fetch_add(1);
+            return false;
+        }
+        
+        size_t worker_idx = ticker_to_worker_[ticker_id];
+        if (worker_idx >= workers_.size()) {
+            submission_failures_.fetch_add(1);
+            return false;
+        }
+        
+        total_submissions_.fetch_add(1);
+        return workers_[worker_idx]->submit_work(std::move(work_item));
+    }
+    
+    // Submit work with automatic load balancing
+    bool submit_work(WorkItem<WorkType> work_item) {
+        if (workers_.empty()) {
+            submission_failures_.fetch_add(1);
+            return false;
+        }
+        
+        // Round-robin load balancing
+        size_t worker_idx = round_robin_counter_.fetch_add(1) % workers_.size();
+        
+        total_submissions_.fetch_add(1);
+        return workers_[worker_idx]->submit_work(std::move(work_item));
+    }
+    
+    // Configure ticker-to-worker mapping
+    void partition_tickers(const std::vector<uint32_t>& ticker_ids) {
+        if (workers_.empty()) return;
+        
+        // Distribute tickers evenly across workers
+        for (size_t i = 0; i < ticker_ids.size(); ++i) {
+            uint32_t ticker_id = ticker_ids[i];
+            if (ticker_id < ticker_to_worker_.size()) {
+                ticker_to_worker_[ticker_id] = i % workers_.size();
+            }
+        }
+        
+        std::cout << "Partitioned " << ticker_ids.size() 
+                 << " tickers across " << workers_.size() << " workers\n";
+    }
+    
+    // Get comprehensive statistics
+    void print_statistics() const {
+        std::cout << "\n=== NUMA Thread Pool Statistics ===\n";
+        std::cout << "Active workers: " << workers_.size() << "\n";
+        std::cout << "Total submissions: " << total_submissions_.load() << "\n";
+        std::cout << "Submission failures: " << submission_failures_.load() << "\n";
+        
+        uint64_t total_tasks = 0;
+        double total_processing_time = 0.0;
+        uint64_t total_queue_waits = 0;
+        uint64_t max_queue_size = 0;
+        
+        std::cout << "\nPer-worker statistics:\n";
+        for (size_t i = 0; i < workers_.size(); ++i) {
+            const auto& worker = workers_[i];
+            uint64_t tasks = worker->get_tasks_processed();
+            double avg_time = worker->get_average_processing_time_us();
+            uint64_t waits = worker->get_queue_waits();
+            size_t queue_size = worker->get_current_queue_size();
+            uint64_t max_queue = worker->get_max_queue_size();
+            
+            std::cout << "  Worker " << i 
+                     << " (CPU " << worker->get_cpu_id() 
+                     << ", NUMA " << worker->get_numa_node() << "): "
+                     << tasks << " tasks, "
+                     << std::fixed << std::setprecision(2) << avg_time << "μs avg, "
+                     << "queue: " << queue_size << "/" << max_queue << ", "
+                     << waits << " waits\n";
+            
+            total_tasks += tasks;
+            total_processing_time += avg_time * tasks;
+            total_queue_waits += waits;
+            max_queue_size = std::max(max_queue_size, max_queue);
+        }
+        
+        if (total_tasks > 0) {
+            std::cout << "\nAggregate metrics:\n";
+            std::cout << "  Total tasks processed: " << total_tasks << "\n";
+            std::cout << "  Average processing time: " 
+                     << std::fixed << std::setprecision(2) << (total_processing_time / total_tasks) << "μs\n";
+            std::cout << "  Total queue waits: " << total_queue_waits << "\n";
+            std::cout << "  Max queue size seen: " << max_queue_size << "\n";
+        }
+    }
+    
+    size_t get_worker_count() const { return workers_.size(); }
+    
+    // Get load distribution
+    std::vector<double> get_load_distribution() const {
+        std::vector<double> loads;
+        loads.reserve(workers_.size());
+        
+        for (const auto& worker : workers_) {
+            double load = static_cast<double>(worker->get_current_queue_size());
+            loads.push_back(load);
+        }
+        
+        return loads;
+    }
+
+private:
+    void initialize_workers() {
+        auto trading_cores = numa_topology_.get_trading_cores();
+        
+        if (trading_cores.empty()) {
+            std::cerr << "No trading cores available\n";
+            return;
+        }
+        
+        // Limit workers based on optimal ticker-to-worker ratio
+        size_t max_workers = std::min(trading_cores.size(), size_t(MAX_WORKERS));
+        size_t optimal_workers = std::min(max_workers, size_t(1000 / TICKERS_PER_WORKER));
+        
+        workers_.reserve(optimal_workers);
+        worker_cpu_mapping_.reserve(optimal_workers);
+        
+        for (size_t i = 0; i < optimal_workers; ++i) {
+            int cpu_id = trading_cores[i % trading_cores.size()];
+            int numa_node = numa_topology_.get_numa_node_for_cpu(cpu_id);
+            
+            auto worker = std::make_unique<NUMAWorkerThread<WorkType>>(cpu_id, numa_node);
+            workers_.push_back(std::move(worker));
+            worker_cpu_mapping_.push_back(cpu_id);
+        }
+        
+        active_workers_ = workers_.size();
+        
+        std::cout << "Initialized " << active_workers_ 
+                 << " workers from " << trading_cores.size() << " available cores\n";
+    }
+    
+    void stop_all_workers() {
+        for (auto& worker : workers_) {
+            worker->stop();
+        }
+    }
+};
+
+// Specialized thread pool for confluence calculations
+using ConfluenceWorkItem = WorkItem<class TickData>;
+using ConfluenceThreadPool = NUMAThreadPool<class TickData>;
+
+// Performance monitoring for thread pools
+class ThreadPoolMonitor {
+private:
+    std::atomic<uint64_t> total_latency_violations_{0};
+    std::atomic<uint64_t> queue_overflow_events_{0};
+    std::atomic<uint64_t> numa_misses_{0};
+    
+    static constexpr uint64_t LATENCY_THRESHOLD_NS = 100000; // 100μs
+    
+public:
+    void record_latency_violation() { total_latency_violations_.fetch_add(1); }
+    void record_queue_overflow() { queue_overflow_events_.fetch_add(1); }
+    void record_numa_miss() { numa_misses_.fetch_add(1); }
+    
+    uint64_t get_latency_violations() const { return total_latency_violations_.load(); }
+    uint64_t get_queue_overflows() const { return queue_overflow_events_.load(); }
+    uint64_t get_numa_misses() const { return numa_misses_.load(); }
+    
+    void print_monitor_stats() const {
+        std::cout << "\n=== Thread Pool Monitor ===\n";
+        std::cout << "Latency violations (>100μs): " << get_latency_violations() << "\n";
+        std::cout << "Queue overflow events: " << get_queue_overflows() << "\n";
+        std::cout << "NUMA locality misses: " << get_numa_misses() << "\n";
+    }
+};
+
+} // namespace trading

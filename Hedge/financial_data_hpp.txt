@@ -1,0 +1,346 @@
+// === Phase 2: Core Engine - Financial Data SoA ===
+#pragma once
+
+#include <array>
+#include <memory>
+#include <cstdint>
+#include <immintrin.h>  // AVX-512 intrinsics
+#include <cassert>
+#include <span>
+
+namespace trading {
+
+// Forward declarations
+struct TickData;
+class FinancialDataSoA;
+
+// Constants optimized for Xeon 6746E
+static constexpr size_t CACHE_LINE_SIZE = 64;
+static constexpr size_t MAX_TICKERS = 1000;
+static constexpr size_t HISTORY_DEPTH = 200;  // 200-bar rolling window
+static constexpr size_t AVX512_ALIGNMENT = 64; // 512-bit alignment
+
+// Tick data structure - compact for network ingestion
+struct alignas(32) TickData {
+    double price;
+    uint64_t volume;
+    uint64_t timestamp_ns;
+    uint32_t ticker_id;
+    uint16_t exchange_id;
+    uint8_t message_type;
+    uint8_t reserved;
+    
+    TickData() = default;
+    TickData(double p, uint64_t v, uint64_t ts, uint32_t tid) 
+        : price(p), volume(v), timestamp_ns(ts), ticker_id(tid), 
+          exchange_id(0), message_type(0), reserved(0) {}
+};
+
+static_assert(sizeof(TickData) == 32, "TickData must be 32 bytes for cache efficiency");
+
+// Structure-of-Arrays layout optimized for AVX-512 operations
+class alignas(CACHE_LINE_SIZE) FinancialDataSoA {
+private:
+    // AVX-512 can process 8 doubles per instruction
+    static constexpr size_t SIMD_WIDTH_DOUBLE = 8;
+    static constexpr size_t PADDED_SIZE = ((HISTORY_DEPTH + SIMD_WIDTH_DOUBLE - 1) / SIMD_WIDTH_DOUBLE) * SIMD_WIDTH_DOUBLE;
+    
+    // Cache-line separated arrays to prevent false sharing
+    alignas(AVX512_ALIGNMENT) std::unique_ptr<double[]> prices_;
+    alignas(AVX512_ALIGNMENT) std::unique_ptr<uint64_t[]> volumes_;
+    alignas(AVX512_ALIGNMENT) std::unique_ptr<uint64_t[]> timestamps_;
+    alignas(AVX512_ALIGNMENT) std::unique_ptr<uint32_t[]> ticker_ids_;
+    
+    // Metadata
+    size_t current_size_;
+    size_t write_index_;
+    uint32_t assigned_ticker_id_;
+    
+public:
+    explicit FinancialDataSoA(uint32_t ticker_id = 0) 
+        : current_size_(0), write_index_(0), assigned_ticker_id_(ticker_id) {
+        
+        // Allocate aligned memory for AVX-512 operations
+        prices_ = std::make_unique<double[]>(PADDED_SIZE);
+        volumes_ = std::make_unique<uint64_t[]>(PADDED_SIZE);
+        timestamps_ = std::make_unique<uint64_t[]>(PADDED_SIZE);
+        ticker_ids_ = std::make_unique<uint32_t[]>(PADDED_SIZE);
+        
+        // Zero-initialize for consistent behavior
+        std::fill_n(prices_.get(), PADDED_SIZE, 0.0);
+        std::fill_n(volumes_.get(), PADDED_SIZE, 0ULL);
+        std::fill_n(timestamps_.get(), PADDED_SIZE, 0ULL);
+        std::fill_n(ticker_ids_.get(), PADDED_SIZE, 0U);
+    }
+    
+    // No copy constructor to prevent expensive operations
+    FinancialDataSoA(const FinancialDataSoA&) = delete;
+    FinancialDataSoA& operator=(const FinancialDataSoA&) = delete;
+    
+    // Move semantics for efficient transfer
+    FinancialDataSoA(FinancialDataSoA&& other) noexcept 
+        : prices_(std::move(other.prices_)),
+          volumes_(std::move(other.volumes_)),
+          timestamps_(std::move(other.timestamps_)),
+          ticker_ids_(std::move(other.ticker_ids_)),
+          current_size_(other.current_size_),
+          write_index_(other.write_index_),
+          assigned_ticker_id_(other.assigned_ticker_id_) {
+        other.current_size_ = 0;
+        other.write_index_ = 0;
+    }
+    
+    FinancialDataSoA& operator=(FinancialDataSoA&& other) noexcept {
+        if (this != &other) {
+            prices_ = std::move(other.prices_);
+            volumes_ = std::move(other.volumes_);
+            timestamps_ = std::move(other.timestamps_);
+            ticker_ids_ = std::move(other.ticker_ids_);
+            current_size_ = other.current_size_;
+            write_index_ = other.write_index_;
+            assigned_ticker_id_ = other.assigned_ticker_id_;
+            other.current_size_ = 0;
+            other.write_index_ = 0;
+        }
+        return *this;
+    }
+    
+    // Add tick data with rolling window behavior
+    void add_tick(const TickData& tick) noexcept {
+        assert(tick.ticker_id == assigned_ticker_id_ || assigned_ticker_id_ == 0);
+        
+        prices_[write_index_] = tick.price;
+        volumes_[write_index_] = tick.volume;
+        timestamps_[write_index_] = tick.timestamp_ns;
+        ticker_ids_[write_index_] = tick.ticker_id;
+        
+        write_index_ = (write_index_ + 1) % HISTORY_DEPTH;
+        if (current_size_ < HISTORY_DEPTH) {
+            ++current_size_;
+        }
+        
+        if (assigned_ticker_id_ == 0) {
+            assigned_ticker_id_ = tick.ticker_id;
+        }
+    }
+    
+    // Batch add for efficient bulk operations
+    void add_ticks(std::span<const TickData> ticks) noexcept {
+        for (const auto& tick : ticks) {
+            add_tick(tick);
+        }
+    }
+    
+    // AVX-512 optimized price calculations
+    // Calculate moving average using vectorized operations
+    double calculate_sma(size_t period) const noexcept {
+        if (period == 0 || period > current_size_) return 0.0;
+        
+        double sum = 0.0;
+        const size_t start_idx = (write_index_ + HISTORY_DEPTH - period) % HISTORY_DEPTH;
+        
+        // Use AVX-512 for vectorized summation when possible
+        if (period >= SIMD_WIDTH_DOUBLE && current_size_ == HISTORY_DEPTH) {
+            const size_t vectorized_count = (period / SIMD_WIDTH_DOUBLE) * SIMD_WIDTH_DOUBLE;
+            __m512d sum_vec = _mm512_setzero_pd();
+            
+            for (size_t i = 0; i < vectorized_count; i += SIMD_WIDTH_DOUBLE) {
+                const size_t idx = (start_idx + i) % HISTORY_DEPTH;
+                if (idx + SIMD_WIDTH_DOUBLE <= HISTORY_DEPTH) {
+                    // Continuous block - can use aligned load
+                    __m512d prices_vec = _mm512_load_pd(&prices_[idx]);
+                    sum_vec = _mm512_add_pd(sum_vec, prices_vec);
+                } else {
+                    // Wrap-around case - use individual loads
+                    for (size_t j = 0; j < SIMD_WIDTH_DOUBLE; ++j) {
+                        sum += prices_[(idx + j) % HISTORY_DEPTH];
+                    }
+                    continue;
+                }
+            }
+            
+            // Horizontal sum of vector
+            sum += _mm512_reduce_add_pd(sum_vec);
+            
+            // Handle remaining elements
+            for (size_t i = vectorized_count; i < period; ++i) {
+                sum += prices_[(start_idx + i) % HISTORY_DEPTH];
+            }
+        } else {
+            // Scalar fallback for small periods
+            for (size_t i = 0; i < period; ++i) {
+                sum += prices_[(start_idx + i) % HISTORY_DEPTH];
+            }
+        }
+        
+        return sum / period;
+    }
+    
+    // High-speed price range calculation (min/max)
+    std::pair<double, double> calculate_price_range(size_t period) const noexcept {
+        if (period == 0 || period > current_size_) {
+            return {0.0, 0.0};
+        }
+        
+        double min_price = std::numeric_limits<double>::max();
+        double max_price = std::numeric_limits<double>::lowest();
+        
+        const size_t start_idx = (write_index_ + HISTORY_DEPTH - period) % HISTORY_DEPTH;
+        
+        // AVX-512 vectorized min/max when beneficial
+        if (period >= SIMD_WIDTH_DOUBLE && current_size_ == HISTORY_DEPTH) {
+            __m512d min_vec = _mm512_set1_pd(std::numeric_limits<double>::max());
+            __m512d max_vec = _mm512_set1_pd(std::numeric_limits<double>::lowest());
+            
+            const size_t vectorized_count = (period / SIMD_WIDTH_DOUBLE) * SIMD_WIDTH_DOUBLE;
+            
+            for (size_t i = 0; i < vectorized_count; i += SIMD_WIDTH_DOUBLE) {
+                const size_t idx = (start_idx + i) % HISTORY_DEPTH;
+                if (idx + SIMD_WIDTH_DOUBLE <= HISTORY_DEPTH) {
+                    __m512d prices_vec = _mm512_load_pd(&prices_[idx]);
+                    min_vec = _mm512_min_pd(min_vec, prices_vec);
+                    max_vec = _mm512_max_pd(max_vec, prices_vec);
+                } else {
+                    // Handle wrap-around scalar
+                    for (size_t j = 0; j < SIMD_WIDTH_DOUBLE; ++j) {
+                        const double price = prices_[(idx + j) % HISTORY_DEPTH];
+                        min_price = std::min(min_price, price);
+                        max_price = std::max(max_price, price);
+                    }
+                    continue;
+                }
+            }
+            
+            // Reduce vectors to scalars
+            min_price = std::min(min_price, _mm512_reduce_min_pd(min_vec));
+            max_price = std::max(max_price, _mm512_reduce_max_pd(max_vec));
+            
+            // Handle remaining elements
+            for (size_t i = vectorized_count; i < period; ++i) {
+                const double price = prices_[(start_idx + i) % HISTORY_DEPTH];
+                min_price = std::min(min_price, price);
+                max_price = std::max(max_price, price);
+            }
+        } else {
+            // Scalar implementation
+            for (size_t i = 0; i < period; ++i) {
+                const double price = prices_[(start_idx + i) % HISTORY_DEPTH];
+                min_price = std::min(min_price, price);
+                max_price = std::max(max_price, price);
+            }
+        }
+        
+        return {min_price, max_price};
+    }
+    
+    // Direct memory access for advanced algorithms
+    // WARNING: Use with caution - no bounds checking
+    const double* prices_data() const noexcept { return prices_.get(); }
+    const uint64_t* volumes_data() const noexcept { return volumes_.get(); }
+    const uint64_t* timestamps_data() const noexcept { return timestamps_.get(); }
+    const uint32_t* ticker_ids_data() const noexcept { return ticker_ids_.get(); }
+    
+    // Safe accessors with bounds checking
+    double get_price(size_t index) const noexcept {
+        if (index >= current_size_) return 0.0;
+        const size_t actual_index = (write_index_ + HISTORY_DEPTH - current_size_ + index) % HISTORY_DEPTH;
+        return prices_[actual_index];
+    }
+    
+    uint64_t get_volume(size_t index) const noexcept {
+        if (index >= current_size_) return 0;
+        const size_t actual_index = (write_index_ + HISTORY_DEPTH - current_size_ + index) % HISTORY_DEPTH;
+        return volumes_[actual_index];
+    }
+    
+    uint64_t get_timestamp(size_t index) const noexcept {
+        if (index >= current_size_) return 0;
+        const size_t actual_index = (write_index_ + HISTORY_DEPTH - current_size_ + index) % HISTORY_DEPTH;
+        return timestamps_[actual_index];
+    }
+    
+    // Latest values (most recent tick)
+    double latest_price() const noexcept {
+        if (current_size_ == 0) return 0.0;
+        const size_t last_index = (write_index_ + HISTORY_DEPTH - 1) % HISTORY_DEPTH;
+        return prices_[last_index];
+    }
+    
+    uint64_t latest_volume() const noexcept {
+        if (current_size_ == 0) return 0;
+        const size_t last_index = (write_index_ + HISTORY_DEPTH - 1) % HISTORY_DEPTH;
+        return volumes_[last_index];
+    }
+    
+    uint64_t latest_timestamp() const noexcept {
+        if (current_size_ == 0) return 0;
+        const size_t last_index = (write_index_ + HISTORY_DEPTH - 1) % HISTORY_DEPTH;
+        return timestamps_[last_index];
+    }
+    
+    // Metadata accessors
+    size_t size() const noexcept { return current_size_; }
+    size_t capacity() const noexcept { return HISTORY_DEPTH; }
+    uint32_t ticker_id() const noexcept { return assigned_ticker_id_; }
+    bool is_full() const noexcept { return current_size_ == HISTORY_DEPTH; }
+    bool empty() const noexcept { return current_size_ == 0; }
+    
+    // Memory usage statistics
+    size_t memory_usage() const noexcept {
+        return PADDED_SIZE * (sizeof(double) + sizeof(uint64_t) * 2 + sizeof(uint32_t));
+    }
+    
+    // Reset for new ticker
+    void reset_for_ticker(uint32_t new_ticker_id) noexcept {
+        current_size_ = 0;
+        write_index_ = 0;
+        assigned_ticker_id_ = new_ticker_id;
+        
+        // Clear data for security (optional in production)
+        std::fill_n(prices_.get(), PADDED_SIZE, 0.0);
+        std::fill_n(volumes_.get(), PADDED_SIZE, 0ULL);
+        std::fill_n(timestamps_.get(), PADDED_SIZE, 0ULL);
+        std::fill_n(ticker_ids_.get(), PADDED_SIZE, 0U);
+    }
+};
+
+// Pool for managing multiple tickers efficiently
+template<size_t MaxTickers = MAX_TICKERS>
+class FinancialDataPool {
+private:
+    std::array<FinancialDataSoA, MaxTickers> pools_;
+    std::array<bool, MaxTickers> active_;
+    size_t active_count_;
+    
+public:
+    FinancialDataPool() : active_count_(0) {
+        active_.fill(false);
+    }
+    
+    // Get data for specific ticker (creates if doesn't exist)
+    FinancialDataSoA& get_ticker_data(uint32_t ticker_id) noexcept {
+        assert(ticker_id < MaxTickers);
+        
+        if (!active_[ticker_id]) {
+            pools_[ticker_id].reset_for_ticker(ticker_id);
+            active_[ticker_id] = true;
+            ++active_count_;
+        }
+        
+        return pools_[ticker_id];
+    }
+    
+    // Check if ticker is active
+    bool has_ticker(uint32_t ticker_id) const noexcept {
+        return ticker_id < MaxTickers && active_[ticker_id];
+    }
+    
+    size_t active_tickers() const noexcept { return active_count_; }
+    
+    // Total memory usage across all active pools
+    size_t total_memory_usage() const noexcept {
+        return active_count_ * pools_[0].memory_usage();
+    }
+};
+
+} // namespace trading
